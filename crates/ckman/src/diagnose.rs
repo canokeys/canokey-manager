@@ -54,10 +54,11 @@ pub fn run() -> CliResult<()> {
                 println!("  (no CanoKey FIDO interface found)");
             }
             for interface in interfaces {
+                let serial = interface.device_serial().map(|serial| serial.to_string());
                 println!(
                     "  {} (serial {}, path {:?})",
                     interface.product.as_deref().unwrap_or("CanoKey"),
-                    interface.serial.as_deref().unwrap_or("unknown"),
+                    serial.as_deref().unwrap_or("unknown"),
                     interface.path
                 );
             }

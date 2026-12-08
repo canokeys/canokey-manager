@@ -16,12 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 canokey.workspace = true
-ckman-core = { path = "../ckman-core", version = "0.2.3" }
-ckman-transport = { path = "../ckman-transport", version = "0.2.3" }
+ckman-core = { path = "../ckman-core", version = "0.2.4" }
+ckman-transport = { path = "../ckman-transport", version = "0.2.4" }
 clap.workspace = true
 clap_complete.workspace = true
 getrandom.workspace = true
 hidapi.workspace = true
+num-bigint.workspace = true
 p256.workspace = true
 p384.workspace = true
 rsa.workspace = true

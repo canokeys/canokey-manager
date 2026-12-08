@@ -14,6 +14,7 @@ use canokey::piv::{
 };
 use canokey::{DeviceProfile, ErrorKind, SecretBytes, SecretReference};
 use clap::{Args, Subcommand, ValueEnum};
+use num_bigint::BigInt;
 use std::io::{self, Read};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1697,7 +1698,8 @@ fn print_certificate(certificate: &piv::Certificate) {
         Ok(info) => {
             println!("  Subject DN:         {}", info.subject.display);
             println!("  Issuer DN:          {}", info.issuer.display);
-            println!("  Serial:             {}", hex_encode(&info.serial_number));
+            let serial = BigInt::from_signed_bytes_be(&info.serial_number);
+            println!("  Serial:             {serial}");
             println!(
                 "  Fingerprint (SHA-256): {}",
                 hex_encode(&info.sha256_fingerprint())

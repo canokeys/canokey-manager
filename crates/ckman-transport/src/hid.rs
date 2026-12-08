@@ -35,6 +35,13 @@ pub struct FidoInterface {
     pub serial: Option<String>,
 }
 
+impl FidoInterface {
+    /// Device serial on firmware that puts the hexadecimal Admin serial in the USB descriptor.
+    pub fn device_serial(&self) -> Option<u32> {
+        u32::from_str_radix(self.serial.as_deref()?, 16).ok()
+    }
+}
+
 /// Pure matching predicate, split out for testability.
 fn matches(vid: u16, pid: u16, usage_page: u16, usage: u16, product: Option<&str>) -> bool {
     if usage_page != FIDO_USAGE_PAGE || usage != FIDO_USAGE {

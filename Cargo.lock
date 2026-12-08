@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "ckman"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "canokey",
  "ckman-core",
@@ -352,6 +352,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hidapi",
  "keyring",
+ "num-bigint",
  "p256",
  "p384",
  "rpassword",
@@ -364,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "ckman-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64ct",
  "canokey",
@@ -399,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "ckman-mangen"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ckman",
  "clap",
@@ -408,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "ckman-transport"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "hidapi",
  "pcsc",

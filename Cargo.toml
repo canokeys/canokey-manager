@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/canokeys/canokey-manager"
@@ -25,6 +25,7 @@ hmac = "0.12"
 hidapi = "2.6"
 keyring = "3"
 k256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+num-bigint = "0.4"
 p256 = { version = "0.13", features = ["pkcs8"] }
 p384 = { version = "0.13", features = ["pkcs8"] }
 p521 = { version = "0.13", default-features = false, features = ["arithmetic"] }

@@ -214,6 +214,9 @@ class Suite:
         self.run('PIV certificate export', 'piv', 'certificates', 'export', '9a', cert_file)
         cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
         public.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(cert.signature_hash_algorithm))
+        info = self.run('PIV certificate serial in decimal', 'piv', 'info')
+        assert str(cert.serial_number) in [line.split(':', 1)[1].strip() for line in info.splitlines()
+                                          if line.strip().startswith('Serial:')]
         exported = self.work / 'piv-export.pem'
         self.run('PIV public export verified', 'piv', 'keys', 'export', '9a', exported, '--verify', *pin)
         assert serialization.load_pem_public_key(exported.read_bytes()).public_numbers() == public.public_numbers()
@@ -294,8 +297,10 @@ class Suite:
         # Provision a throwaway attestation signer using the firmware F9 slot.
         signer = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Test PIV issuer')])
+        # An INTEGER above 128 bits with DER sign padding.
+        issuer_serial = (1 << 151) + 0xab
         issuer = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                  .public_key(signer.public_key()).serial_number(2)
+                  .public_key(signer.public_key()).serial_number(issuer_serial)
                   .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
                   .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
                   .sign(signer, hashes.SHA256()))
@@ -312,6 +317,10 @@ class Suite:
             card.command(0xFE, 0x11, 0xF9, tlv(0x06, signer.private_numbers().private_value.to_bytes(32, 'big')))
             container = tlv(0x70, issuer.public_bytes(serialization.Encoding.DER)) + tlv(0x71, b'\0') + tlv(0xFE, b'')
             card.command(0xDB, 0x3F, 0xFF, tlv(0x5C, bytes.fromhex('5fff01')) + tlv(0x53, container))
+        info = self.run('PIV attestation certificate serial in decimal', 'piv', 'info')
+        f9_info = info.split('Slot   f9 (Attestation):', 1)[1]
+        assert [line.split(':', 1)[1].strip() for line in f9_info.splitlines()
+                if line.strip().startswith('Serial:')] == [str(issuer_serial)]
         self.run('PIV attested key generate', 'piv', 'keys', 'generate', '9e', public_file, '-a', 'ecc-p256', *management)
         self.run('PIV attestation export', 'piv', 'keys', 'attest', '9e', cert_file)
         attested = x509.load_pem_x509_certificate(cert_file.read_bytes())

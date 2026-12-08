@@ -351,13 +351,7 @@ impl FidoLink {
             if let Ok(api) = hidapi::HidApi::new() {
                 let matches: Vec<_> = hid::list_fido_interfaces(&api)
                     .into_iter()
-                    .filter(|interface| {
-                        interface
-                            .serial
-                            .as_deref()
-                            .and_then(|s| u32::from_str_radix(s, 16).ok())
-                            == Some(serial)
-                    })
+                    .filter(|interface| interface.device_serial() == Some(serial))
                     .collect();
                 if matches.len() == 1 {
                     let mut nonce = [0; 8];
@@ -386,11 +380,12 @@ impl FidoLink {
                         "multiple CanoKey FIDO interfaces found; select one with --device or --reader:"
                         .to_string();
                     for interface in &interfaces {
+                        let serial = interface.device_serial().map(|serial| serial.to_string());
                         message.push_str(&format!(
                             "
   {} (serial {}, path {:?})",
                             interface.product.as_deref().unwrap_or("CanoKey"),
-                            interface.serial.as_deref().unwrap_or("unknown"),
+                            serial.as_deref().unwrap_or("unknown"),
                             interface.path
                         ));
                     }
