@@ -77,15 +77,15 @@ pub enum PivCommand {
         /// input) ('-' for stdin).
         input: String,
         /// File to write the signature to ('-' for stdout). ECDSA signatures
-        /// are DER-encoded; RSA, SM2 (raw r||s), Ed25519 and ML-DSA-65 are
+        /// are DER-encoded. RSA, SM2 (raw r||s), EdDSA and ML-DSA are
         /// raw bytes.
         output: String,
         /// Hash algorithm for the message (RSA/ECC; default SHA-256). SM2,
-        /// Ed25519 and ML-DSA-65 sign the message directly.
+        /// EdDSA and ML-DSA sign the message directly.
         #[arg(long, value_enum, conflicts_with = "raw")]
         hash: Option<HashArg>,
         /// Input is already the exact operation input: a modulus-sized
-        /// encoded block (RSA), a digest (ECC/SM2), or the message (Ed25519).
+        /// encoded block (RSA), a digest (ECC/SM2), or the message (EdDSA).
         #[arg(long)]
         raw: bool,
         #[command(flatten)]
@@ -105,13 +105,13 @@ pub enum PivCommand {
         #[command(flatten)]
         pin: PinArgs,
     },
-    /// Derive a raw ECDH/X25519 shared secret with a slot's key (no KDF).
+    /// Derive a raw ECDH, X25519 or X448 shared secret (no KDF).
     Derive {
-        /// PIV slot holding an ECC/X25519 key.
+        /// PIV slot holding an ECDH, X25519 or X448 key.
         #[arg(value_parser = parse_slot)]
         slot: Slot,
         /// File containing the peer public key (uncompressed SEC1 point, or
-        /// 32 bytes for X25519) ('-' for stdin).
+        /// 32 bytes for X25519, or 56 bytes for X448) ('-' for stdin).
         peer_public_key: String,
         /// File to write the shared secret to ('-' for stdout).
         /// File permissions are restricted to 0600 on Unix.
@@ -119,12 +119,13 @@ pub enum PivCommand {
         #[command(flatten)]
         pin: PinArgs,
     },
-    /// Decapsulate an ML-KEM-768 ciphertext with a slot's key.
+    /// Decapsulate an ML-KEM ciphertext with a slot's key.
     Decapsulate {
-        /// PIV slot holding an ML-KEM-768 key.
+        /// PIV slot holding an ML-KEM-512, ML-KEM-768 or ML-KEM-1024 key.
         #[arg(value_parser = parse_slot)]
         slot: Slot,
-        /// File containing the 1088-byte ciphertext ('-' for stdin).
+        /// File containing the ciphertext (768, 1088 or 1568 bytes,
+        /// respectively) ('-' for stdin).
         ciphertext: String,
         /// File to write the 32-byte shared secret to ('-' for stdout).
         /// File permissions are restricted to 0600 on Unix.
@@ -536,8 +537,14 @@ pub enum KeyAlgorithmArg {
     Sm2,
     Ed25519,
     X25519,
+    Ed448,
+    X448,
+    MlDsa44,
     MlDsa65,
+    MlDsa87,
+    MlKem512,
     MlKem768,
+    MlKem1024,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -774,13 +781,15 @@ fn sign(
             | Algorithm::EccP521
             | Algorithm::Secp256k1
             | Algorithm::Sm2 => Mode::Digest,
-            Algorithm::Ed25519 => Mode::Message,
-            Algorithm::MlDsa65 => {
-                return Err("--raw does not apply to ML-DSA-65; omit it to sign the message".into())
+            Algorithm::Ed25519 | Algorithm::Ed448 => Mode::Message,
+            Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87 => {
+                return Err("--raw does not apply to ML-DSA; omit it to sign the message".into())
             }
-            Algorithm::X25519 | Algorithm::MlKem768 => {
-                return Err("this algorithm cannot sign".into())
-            }
+            Algorithm::X25519
+            | Algorithm::X448
+            | Algorithm::MlKem512
+            | Algorithm::MlKem768
+            | Algorithm::MlKem1024 => return Err("this algorithm cannot sign".into()),
         };
         run_with_pin(&mut session, &pin.pin, |profile, access, exchange| {
             let input = match mode {
@@ -793,33 +802,14 @@ fn sign(
         .as_bytes()
         .to_vec()
     } else {
-        if hash.is_some()
-            && matches!(
-                algorithm,
-                Algorithm::Sm2 | Algorithm::Ed25519 | Algorithm::MlDsa65
-            )
-        {
+        let digest = signing_hash(algorithm, hash.unwrap_or(HashArg::Sha256));
+        if hash.is_some() && digest.is_none() {
             return Err(
                 "--hash applies to RSA/ECC only; this algorithm signs the message directly".into(),
             );
         }
-        let hash = match (hash, algorithm) {
-            (Some(hash), _) => Some(hash_algorithm(hash)),
-            (
-                None,
-                Algorithm::Rsa1024
-                | Algorithm::Rsa2048
-                | Algorithm::Rsa3072
-                | Algorithm::Rsa4096
-                | Algorithm::EccP256
-                | Algorithm::EccP384
-                | Algorithm::EccP521
-                | Algorithm::Secp256k1,
-            ) => Some(x509::HashAlgorithm::Sha256),
-            (None, _) => None,
-        };
         run_with_pin(&mut session, &pin.pin, |profile, access, exchange| {
-            piv::sign_message(profile, slot, algorithm, hash, &data, access, exchange)
+            piv::sign_message(profile, slot, algorithm, digest, &data, access, exchange)
         })?
     };
     write_output(output, &signature)?;
@@ -879,8 +869,9 @@ fn derive(
             | Algorithm::EccP521
             | Algorithm::Secp256k1
             | Algorithm::X25519
+            | Algorithm::X448
     ) {
-        return Err("derive requires an ECC (ECDH) or X25519 key in the slot".into());
+        return Err("derive requires an ECDH, X25519 or X448 key in the slot".into());
     }
     let secret = run_with_pin(&mut session, &pin.pin, |profile, access, exchange| {
         piv::derive(profile, slot, algorithm, peer.clone(), access, exchange)
@@ -902,13 +893,17 @@ fn decapsulate(
     let mut destination = SecretOutput::new(output)?;
     let mut session = PivSession::connect(device, reader)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
-    if algorithm != Algorithm::MlKem768 {
-        return Err("decapsulate requires an ML-KEM-768 key in the slot".into());
+    if !matches!(
+        algorithm,
+        Algorithm::MlKem512 | Algorithm::MlKem768 | Algorithm::MlKem1024
+    ) {
+        return Err("decapsulate requires an ML-KEM key in the slot".into());
     }
     let secret = run_with_pin(&mut session, &pin.pin, |profile, access, exchange| {
-        piv::decapsulate(
+        piv::decapsulate_with_algorithm(
             profile,
             slot,
+            algorithm,
             SecretBytes::new(ciphertext.clone()),
             access,
             exchange,
@@ -1498,8 +1493,14 @@ fn key_algorithm(arg: KeyAlgorithmArg) -> Algorithm {
         KeyAlgorithmArg::Sm2 => Algorithm::Sm2,
         KeyAlgorithmArg::Ed25519 => Algorithm::Ed25519,
         KeyAlgorithmArg::X25519 => Algorithm::X25519,
+        KeyAlgorithmArg::Ed448 => Algorithm::Ed448,
+        KeyAlgorithmArg::X448 => Algorithm::X448,
+        KeyAlgorithmArg::MlDsa44 => Algorithm::MlDsa44,
         KeyAlgorithmArg::MlDsa65 => Algorithm::MlDsa65,
+        KeyAlgorithmArg::MlDsa87 => Algorithm::MlDsa87,
+        KeyAlgorithmArg::MlKem512 => Algorithm::MlKem512,
         KeyAlgorithmArg::MlKem768 => Algorithm::MlKem768,
+        KeyAlgorithmArg::MlKem1024 => Algorithm::MlKem1024,
     }
 }
 
@@ -1789,8 +1790,14 @@ fn session_algorithm_name(profile: &DeviceProfile, id: u8) -> Option<&'static st
         Algorithm::Sm2 => "SM2",
         Algorithm::Ed25519 => "ED25519",
         Algorithm::X25519 => "X25519",
+        Algorithm::Ed448 => "ED448",
+        Algorithm::X448 => "X448",
+        Algorithm::MlDsa44 => "ML-DSA-44",
         Algorithm::MlDsa65 => "ML-DSA-65",
+        Algorithm::MlDsa87 => "ML-DSA-87",
+        Algorithm::MlKem512 => "ML-KEM-512",
         Algorithm::MlKem768 => "ML-KEM-768",
+        Algorithm::MlKem1024 => "ML-KEM-1024",
     })
 }
 
@@ -2445,9 +2452,14 @@ fn require_export_verification(algorithm: Algorithm) -> CliResult<()> {
     }
 }
 
-fn certificate_hash(algorithm: Algorithm, hash: HashArg) -> Option<x509::HashAlgorithm> {
+fn signing_hash(algorithm: Algorithm, hash: HashArg) -> Option<x509::HashAlgorithm> {
     match algorithm {
-        Algorithm::Ed25519 | Algorithm::Sm2 | Algorithm::MlDsa65 => None,
+        Algorithm::Sm2
+        | Algorithm::Ed25519
+        | Algorithm::Ed448
+        | Algorithm::MlDsa44
+        | Algorithm::MlDsa65
+        | Algorithm::MlDsa87 => None,
         _ => Some(hash_algorithm(hash)),
     }
 }
@@ -2553,7 +2565,7 @@ fn rsa_pkcs1v15_verify(
 
 fn read_signing_public_key(path: &str, hash: HashArg) -> CliResult<keys::ImportedPublicKey> {
     let parsed = keys::parse_public_key(&read_input(path)?).map_err(|error| format!("{error}"))?;
-    x509::signature_algorithm(parsed.algorithm, certificate_hash(parsed.algorithm, hash))?;
+    x509::signature_algorithm(parsed.algorithm, signing_hash(parsed.algorithm, hash))?;
     Ok(parsed)
 }
 
@@ -2686,7 +2698,7 @@ fn certificates(
                 }
             };
             validate_slot_public_key(&metadata, algorithm, &spki_der)?;
-            x509::signature_algorithm(algorithm, certificate_hash(algorithm, *hash))?;
+            x509::signature_algorithm(algorithm, signing_hash(algorithm, *hash))?;
             session.confirm_certificate_change(
                 (*slot).into(),
                 overwrite::CertificateChange::Replace,
@@ -2709,7 +2721,7 @@ fn certificates(
                         algorithm,
                         spki_der: &spki_der,
                         subject,
-                        hash: certificate_hash(algorithm, *hash),
+                        hash: signing_hash(algorithm, *hash),
                         access: management.pin_and_management(pin)?,
                     },
                     now,
@@ -2772,7 +2784,7 @@ fn certificates(
                         algorithm: parsed.algorithm,
                         spki_der: &parsed.spki_der,
                         subject,
-                        hash: certificate_hash(parsed.algorithm, *hash),
+                        hash: signing_hash(parsed.algorithm, *hash),
                         access: canokey::piv::Access::Pin(pin),
                     },
                     exchange,
@@ -3360,16 +3372,23 @@ mod tests {
     }
 
     #[test]
-    fn certificate_hash_matches_message_signing_algorithms() {
-        for algorithm in [Algorithm::Ed25519, Algorithm::Sm2, Algorithm::MlDsa65] {
+    fn signing_hash_matches_message_signing_algorithms() {
+        for algorithm in [
+            Algorithm::Sm2,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+            Algorithm::MlDsa44,
+            Algorithm::MlDsa65,
+            Algorithm::MlDsa87,
+        ] {
             for hash in [HashArg::Sha256, HashArg::Sha384, HashArg::Sha512] {
-                let selected = certificate_hash(algorithm, hash);
+                let selected = signing_hash(algorithm, hash);
                 assert!(selected.is_none());
                 assert!(x509::signature_algorithm(algorithm, selected).is_ok());
             }
         }
         for algorithm in [Algorithm::Rsa2048, Algorithm::EccP256, Algorithm::EccP384] {
-            let selected = certificate_hash(algorithm, HashArg::Sha256);
+            let selected = signing_hash(algorithm, HashArg::Sha256);
             assert!(selected.is_some());
             assert!(x509::signature_algorithm(algorithm, selected).is_ok());
         }

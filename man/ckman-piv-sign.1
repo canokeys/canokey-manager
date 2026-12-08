@@ -10,7 +10,7 @@ Sign data with a slot\*(Aqs key (hash with \-\-hash, or pass the exact operation
 .SH OPTIONS
 .TP
 \fB\-\-hash\fR \fI<HASH>\fR
-Hash algorithm for the message (RSA/ECC; default SHA\-256). SM2, Ed25519 and ML\-DSA\-65 sign the message directly
+Hash algorithm for the message (RSA/ECC; default SHA\-256). SM2, EdDSA and ML\-DSA sign the message directly
 .br
 
 .br
@@ -25,7 +25,7 @@ sha512
 .RE
 .TP
 \fB\-\-raw\fR
-Input is already the exact operation input: a modulus\-sized encoded block (RSA), a digest (ECC/SM2), or the message (Ed25519)
+Input is already the exact operation input: a modulus\-sized encoded block (RSA), a digest (ECC/SM2), or the message (EdDSA)
 .TP
 \fB\-P\fR, \fB\-\-pin\fR \fI<PIN>\fR
 PIN code (prompted when needed)
@@ -40,4 +40,4 @@ PIV slot
 File containing the message (or, with \-\-raw, the exact operation input) (\*(Aq\-\*(Aq for stdin)
 .TP
 <\fIOUTPUT\fR>
-File to write the signature to (\*(Aq\-\*(Aq for stdout). ECDSA signatures are DER\-encoded; RSA, SM2 (raw r||s), Ed25519 and ML\-DSA\-65 are raw bytes
+File to write the signature to (\*(Aq\-\*(Aq for stdout). ECDSA signatures are DER\-encoded. RSA, SM2 (raw r||s), EdDSA and ML\-DSA are raw bytes

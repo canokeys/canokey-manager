@@ -646,10 +646,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Vendor extension commands the OATH applet answers before its
-/// access-validation gate (KeePassXC-style challenge-response); they need no
-/// password even when one is set, and are gated to the pinned 3.1 evidence by
-/// libcanokey.
+/// The vendor serial command works without an OATH password on 3.1.x and 4.0.x.
 fn serial(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
     let mut target = single_target(&pcsc, device, reader)?;

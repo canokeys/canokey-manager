@@ -12,6 +12,7 @@ canokey.workspace = true
 ckman-transport = { path = "../ckman-transport", version = "0.2.3" }
 curve25519-dalek.workspace = true
 der.workspace = true
+ed448-goldilocks-plus.workspace = true
 fips203.workspace = true
 fips204.workspace = true
 hmac.workspace = true

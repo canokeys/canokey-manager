@@ -7,7 +7,9 @@ use ckman_transport::hid::{self, HidReportIo};
 use ckman_transport::pcsc::Pcsc;
 
 use canokey::ctap::pin::Permissions;
-use canokey::ctap::{PinUvAuthProtocol, PublicKeyCredentialDescriptor, UserEntity};
+use canokey::ctap::{
+    AuthenticatorInfo, PinUvAuthProtocol, PublicKeyCredentialDescriptor, UserEntity,
+};
 use canokey::ErrorKind;
 use clap::{ArgGroup, Subcommand};
 use std::io::{self, Read as _};
@@ -545,12 +547,8 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
             .collect();
         println!("Options:                {}", rendered.join(", "));
     }
-    if let Some(algorithms) = info.algorithms() {
-        let rendered: Vec<String> = algorithms
-            .iter()
-            .map(|algorithm| algorithm_name(algorithm.alg, sm2))
-            .collect();
-        println!("Algorithms:             {}", rendered.join(", "));
+    if let Some(algorithms) = format_algorithms(&info, sm2) {
+        println!("Algorithms:             {algorithms}");
         if sm2.is_none() {
             println!("Note: SM2 names are inferred from historical CanoKey IDs; custom IDs may be misidentified. Use fido info --admin-pin PIN to read the actual SM2 configuration (requires PC/SC).");
         }
@@ -570,15 +568,23 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
     Ok(())
 }
 
+fn format_algorithms(info: &AuthenticatorInfo, sm2: Option<Option<i64>>) -> Option<String> {
+    // This CTAP firmware field is available over both HID and PC/SC.
+    let firmware_4 = matches!(info.firmware_version(), Some(400..=499));
+    let names: Vec<_> = info
+        .algorithms()?
+        .iter()
+        .map(|algorithm| algorithm_name(algorithm.alg, sm2, firmware_4))
+        .collect();
+    Some(names.join(", "))
+}
+
 // None: not read; Some(None): verified disabled; Some(Some(id)): verified ID.
-fn algorithm_name(id: i64, sm2: Option<Option<i64>>) -> String {
-    // CanoKey-specific interpretation, not a change to the global COSE registry.
-    // SM2 originally defaulted to -48 (core 0ddb93bc); core 64f54499 changed
-    // the default to -54 after -48 was assigned to ML-DSA-44. Existing SM2
-    // configuration survives upgrades. See docs/fido-sm2.md.
+fn algorithm_name(id: i64, sm2: Option<Option<i64>>, firmware_4: bool) -> String {
+    // Legacy CanoKey firmware can advertise SM2 at the ID now used by ML-DSA-44.
     match (id, sm2) {
         (_, Some(Some(configured))) if id == configured => format!("SM2 (COSE {id}, configured)"),
-        (-48, None) => "SM2 (COSE -48, legacy CanoKey ID)".into(),
+        (-48, None) if !firmware_4 => "SM2 (COSE -48, legacy CanoKey ID)".into(),
         (-54, None) => "SM2 (COSE -54, CanoKey ID)".into(),
         _ => format!("{:?}", canokey::ctap::cose::CoseAlgorithm::from_id(id)),
     }
@@ -1059,33 +1065,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn info_transcripts_use_canokey_sm2_ids_without_hiding_ml_dsa65() {
-        // Minimal getInfo transcripts: algorithms from the C core's
-        // ctap_get_info (0ddb93bc) and ctap_prepare_get_info_stream
-        // (64f54499). Required versions/AAGUID follow the ctap2 fixtures.
-        // The custom-ID case must retain its unknown raw ID.
-        for (firmware, algorithm_array, expected, configured, verified_expected) in [
-            ("3.0.1", "83a264747970656a7075626c69632d6b657963616c6726a264747970656a7075626c69632d6b657963616c6727a264747970656a7075626c69632d6b657963616c67382f",
-             "Es256, Ed25519, SM2 (COSE -48, legacy CanoKey ID)", Some(-48),
+    fn info_transcripts_distinguish_legacy_sm2_and_ml_dsa44() {
+        use canokey::ctap::cbor::{encode, Value};
+
+        // COSE IDs advertised by legacy firmware and 4.0.0.
+        for (firmware, version, ids, configured, inferred, verified) in [
+            ("3.0.1", None, &[-7, -8, -48][..], Some(-48),
+             "Es256, Ed25519, SM2 (COSE -48, legacy CanoKey ID)",
              "Es256, Ed25519, SM2 (COSE -48, configured)"),
-            ("3.0.1 (SM2 disabled)", "82a264747970656a7075626c69632d6b657963616c6726a264747970656a7075626c69632d6b657963616c6727",
-             "Es256, Ed25519", None, "Es256, Ed25519"),
-            ("4.0.0", "84a264747970656a7075626c69632d6b657963616c6726a264747970656a7075626c69632d6b657963616c6727a264747970656a7075626c69632d6b657963616c673835a264747970656a7075626c69632d6b657963616c673830",
-             "Es256, Ed25519, SM2 (COSE -54, CanoKey ID), MlDsa65", Some(-54),
-             "Es256, Ed25519, SM2 (COSE -54, configured), MlDsa65"),
-            ("3.0.1 (custom config)", "83a264747970656a7075626c69632d6b657963616c6726a264747970656a7075626c69632d6b657963616c6727a264747970656a7075626c69632d6b657963616c673863",
-             "Es256, Ed25519, Unknown(-100)", Some(-100),
-             "Es256, Ed25519, SM2 (COSE -100, configured)"),
+            ("3.0.1 (SM2 disabled)", None, &[-7, -8], None,
+             "Es256, Ed25519", "Es256, Ed25519"),
+            ("4.0.0", Some(400), &[-7, -8, -35, -53, -49, -48, -50, -54], Some(-54),
+             "Es256, Ed25519, Es384, Ed448, MlDsa65, MlDsa44, MlDsa87, SM2 (COSE -54, CanoKey ID)",
+             "Es256, Ed25519, Es384, Ed448, MlDsa65, MlDsa44, MlDsa87, SM2 (COSE -54, configured)"),
+            ("3.0.1 (custom ID)", None, &[-7, -8, -100], Some(-100),
+             "Es256, Ed25519, Unknown(-100)", "Es256, Ed25519, SM2 (COSE -100, configured)"),
         ] {
-            let response_hex = format!(
-                "00a30181684649444f5f325f300350244eb29ee0904e4981fe1f20f8d3b8f40a{algorithm_array}9000"
-            );
-            let response: Vec<u8> = (0..response_hex.len()).step_by(2)
-                .map(|i| u8::from_str_radix(&response_hex[i..i + 2], 16).unwrap())
-                .collect();
+            let algorithms = ids.iter().map(|&id| Value::Map(vec![
+                (Value::Text("type".into()), Value::Text("public-key".into())),
+                (Value::Text("alg".into()), Value::from_int(id)),
+            ])).collect();
+            let mut fields = vec![
+                (Value::Unsigned(1), Value::Array(vec![Value::Text("FIDO_2_0".into())])),
+                (Value::Unsigned(3), Value::Bytes(vec![0; 16])),
+                (Value::Unsigned(10), Value::Array(algorithms)),
+            ];
+            if let Some(version) = version {
+                fields.push((Value::Unsigned(14), Value::Unsigned(version)));
+            }
+            let mut response = vec![0];
+            response.extend(encode(&Value::Map(fields)).unwrap());
+            response.extend([0x90, 0]);
             let mut transcript = [
-                (&[0, 0xa4, 4, 0, 8, 0xf0, 0x43, 0x41, 0x4e, 0x4f, 0x46, 0x49, 0x44][..], vec![0x90, 0]),
-                (&[0x80, 0x10, 0, 0, 1, 4][..], response),
+                (b"\x00\xa4\x04\x00\x08\xf0CANOFID".as_slice(), vec![0x90, 0]),
+                (b"\x80\x10\x00\x00\x01\x04".as_slice(), response),
             ].into_iter();
             let info = fido::get_info(&mut |command| -> io::Result<Vec<u8>> {
                 let (expected, response) = transcript.next().expect("unexpected APDU");
@@ -1093,22 +1106,16 @@ mod tests {
                 Ok(response)
             }).unwrap();
             assert!(transcript.next().is_none());
-            let rendered = info.algorithms().unwrap().iter()
-                .map(|algorithm| algorithm_name(algorithm.alg, None))
-                .collect::<Vec<_>>().join(", ");
-            assert_eq!(rendered, expected, "{firmware}");
-            let verified = info.algorithms().unwrap().iter()
-                .map(|algorithm| algorithm_name(algorithm.alg, Some(configured)))
-                .collect::<Vec<_>>().join(", ");
-            assert_eq!(verified, verified_expected, "{firmware}");
+            assert_eq!(format_algorithms(&info, None).as_deref(), Some(inferred), "{firmware}");
+            assert_eq!(format_algorithms(&info, Some(configured)).as_deref(), Some(verified), "{firmware}");
         }
         // An authoritative custom ID overrides even a standard COSE name.
         assert_eq!(
-            algorithm_name(-49, Some(Some(-49))),
+            algorithm_name(-49, Some(Some(-49)), false),
             "SM2 (COSE -49, configured)"
         );
         // Do not infer a legacy default when the actual config differs.
-        assert_eq!(algorithm_name(-48, Some(Some(-100))), "MlDsa44");
+        assert_eq!(algorithm_name(-48, Some(Some(-100)), false), "MlDsa44");
     }
 
     #[test]

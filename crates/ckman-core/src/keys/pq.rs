@@ -17,8 +17,12 @@ pub(super) fn seed<'a>(
     public_key: Option<&[u8]>,
 ) -> Result<&'a [u8], KeyError> {
     let (width, expanded_width) = match algorithm {
+        Algorithm::MlDsa44 => (32, 2560),
         Algorithm::MlDsa65 => (32, 4032),
+        Algorithm::MlDsa87 => (32, 4896),
+        Algorithm::MlKem512 => (64, 1632),
         Algorithm::MlKem768 => (64, 2400),
+        Algorithm::MlKem1024 => (64, 3168),
         _ => return Err(KeyError::Unsupported),
     };
     let (seed, expanded) = if private_key.len() == width {
@@ -65,31 +69,40 @@ struct Derived {
 }
 
 fn derive(algorithm: Algorithm, seed: &[u8]) -> Result<Derived, KeyError> {
-    match algorithm {
-        Algorithm::MlDsa65 => {
+    macro_rules! dsa {
+        ($params:ident) => {{
             use fips204::traits::{KeyGen, SerDes};
             let seed = seed.try_into().map_err(|_| KeyError::Encoding)?;
-            let (public, private) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
+            let (public, private) = fips204::$params::KG::keygen_from_seed(seed);
             let expanded = Zeroizing::new(private.into_bytes());
             Ok(Derived {
                 public: public.into_bytes().to_vec(),
                 expanded: Zeroizing::new(expanded.to_vec()),
             })
-        }
-        Algorithm::MlKem768 => {
+        }};
+    }
+    macro_rules! kem {
+        ($params:ident) => {{
             use fips203::traits::{KeyGen, SerDes};
-            if seed.len() != 64 {
-                return Err(KeyError::Encoding);
-            }
-            let d = Zeroizing::new(seed[..32].try_into().map_err(|_| KeyError::Encoding)?);
-            let z = Zeroizing::new(seed[32..].try_into().map_err(|_| KeyError::Encoding)?);
-            let (public, private) = fips203::ml_kem_768::KG::keygen_from_seed(*d, *z);
+            let seed: &[u8; 64] = seed.try_into().map_err(|_| KeyError::Encoding)?;
+            let (d, z) = seed.split_at(32);
+            let d = Zeroizing::new(d.try_into().map_err(|_| KeyError::Encoding)?);
+            let z = Zeroizing::new(z.try_into().map_err(|_| KeyError::Encoding)?);
+            let (public, private) = fips203::$params::KG::keygen_from_seed(*d, *z);
             let expanded = Zeroizing::new(private.into_bytes());
             Ok(Derived {
                 public: public.into_bytes().to_vec(),
                 expanded: Zeroizing::new(expanded.to_vec()),
             })
-        }
+        }};
+    }
+    match algorithm {
+        Algorithm::MlDsa44 => dsa!(ml_dsa_44),
+        Algorithm::MlDsa65 => dsa!(ml_dsa_65),
+        Algorithm::MlDsa87 => dsa!(ml_dsa_87),
+        Algorithm::MlKem512 => kem!(ml_kem_512),
+        Algorithm::MlKem768 => kem!(ml_kem_768),
+        Algorithm::MlKem1024 => kem!(ml_kem_1024),
         _ => Err(KeyError::Unsupported),
     }
 }

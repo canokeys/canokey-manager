@@ -33,9 +33,8 @@ crate releases require newer rustc and must be pinned down.
 
 ## libcanokey version policy
 
-libcanokey is consumed from crates.io (`canokey = "0.1"`, with the `x509`
-and `clientpin` features). Bump the version deliberately and re-run the
-transcript tests when upgrading.
+Use the crates.io `canokey` dependency with the `x509` and `clientpin`
+features. Re-run the transcript tests when upgrading.
 
 ## Testing conventions
 
@@ -49,7 +48,6 @@ run against a real key from tests or CI without explicit operator intent.
 
 ## Releases
 
-libcanokey comes from crates.io, so crates.io publishing is unblocked.
 Publish crates in dependency order: `ckman-transport` → `ckman-core` →
 `ckman`. Releases ship as GitHub-release binaries via cargo-dist
 (`dist-workspace.toml`); pushing a `v*` tag runs

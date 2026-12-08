@@ -20,7 +20,9 @@ if [[ -z "${CANOKEY_USBIP:-}" && "${CANOKEY_TEST_PRIVATE_IFD:-}" != "1" ]]; then
 fi
 : "${CANOKEY_PCSC_READER:?canokey-usbip did not expose a PC/SC reader}"
 : "${CANOKEY_FIRMWARE_VERSION:?canokey-usbip did not expose a firmware version}"
-: "${CANOKEY_USBIP_WORK_DIR:?smoke.sh did not provide a work directory}"
+: "${CANOKEY_USBIP_WORK_DIR:?device test did not provide a work directory}"
+
+CANOKEY_FIRMWARE_VERSION_NORMALIZED="$("$script_dir/firmware.sh" normalize "$CANOKEY_FIRMWARE_VERSION")"
 
 if [[ -n "${CKMAN_BIN:-}" ]]; then
   CKMAN=("$CKMAN_BIN" --reader "$CANOKEY_PCSC_READER")
@@ -29,6 +31,13 @@ elif [[ -x "$script_dir/../../target/debug/ckman" ]]; then
 else
   CKMAN=(cargo run --quiet --bin ckman -- --reader "$CANOKEY_PCSC_READER")
 fi
+
+require_destructive() {
+  if [[ "${CKMAN_DESTRUCTIVE:-}" != 1 ]]; then
+    echo "This test writes to the device. Set CKMAN_DESTRUCTIVE=1 for a disposable test key." >&2
+    exit 1
+  fi
+}
 
 section() {
   printf '\n=== %s ===\n' "$1"

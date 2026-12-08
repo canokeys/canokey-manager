@@ -4,7 +4,8 @@
 # unlisted combinations report "unknown" (a harness error inside lifecycle
 # scripts; the CI workflow skips non-"supported" entries), so this file is
 # the auditable record of what has been validated. Prefixes cover the
-# canokey-usbip release catalog: 1.3, 1.5.2, 1.6.1, 1.6.2, 2.0.x, 3.0.x, 3.1.0.
+# canokey-usbip release catalog: 1.3, 1.5.2, 1.6.1, 1.6.2, 2.0.x, 3.0.x,
+# 3.1.x and 4.0.0.
 # Grow this file as lifecycle scripts are ported; see README.md.
 
 # OATH
@@ -63,9 +64,8 @@
 3.1	piv-lifecycle	supported
 
 # PIV private-key operations gated beyond the lifecycle's 2.0 baseline:
-# ML-KEM-768 decapsulation and SM2 agreement are 3.1 evidence; the RNG
-# command needs PIV application version 6.0+, and catalog firmware reports
-# 5.7.0, so piv-rng is unsupported on every prefix.
+# ML-KEM-768 decapsulation and SM2 agreement are covered on 3.1.x and 4.0.0.
+# Random requires PIV application version 6.0 or later.
 1.3	piv-ml-kem	unsupported
 1.5	piv-ml-kem	unsupported
 1.6	piv-ml-kem	unsupported

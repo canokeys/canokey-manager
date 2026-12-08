@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CANOKEY_USBIP_SHA: 8b972d05995471f54b35d16404aa90a7e8a85b9f
+  CANOKEY_USBIP_SHA: 6fdf8e86e4af91906abec310e942eb99c2f439a6
 
 jobs:
   firmware-catalog:

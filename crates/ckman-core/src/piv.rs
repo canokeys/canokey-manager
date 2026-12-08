@@ -3,8 +3,8 @@
 //! storage) and host-side certificate/CSR generation whose private-key
 //! signature runs on the device.
 //!
-//! As in the OATH wrappers, every operation re-SELECTs the PIV applet and
-//! re-authenticates from owned credentials; nothing here caches login state.
+//! Operations select the PIV applet and apply the supplied access credentials.
+//! The firmware determines whether re-selection clears existing grants.
 //! PINs/PUKs are 6-8 byte credentials enforced by [`Pin`]/[`Puk`]; the
 //! management key is 24 bytes of 3DES or AES-192.
 //!
@@ -93,13 +93,13 @@ fn options() -> OperationOptions {
 
 /// The factory-default management key bytes, documented for the user after a
 /// reset. The wire algorithm is the card's: 3DES on firmware through 3.0.3,
-/// AES-192 on 3.1.0. It is never submitted implicitly.
+/// AES-192 on 3.1.x and 4.0.x. It is never submitted implicitly.
 pub const DEFAULT_MANAGEMENT_KEY: [u8; 24] = [
     1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8,
 ];
 
 /// The default management key typed for the card's management algorithm
-/// (3DES on firmware through 3.0.3, AES-192 on 3.1.0).
+/// (3DES on firmware through 3.0.3, AES-192 on 3.1.x and 4.0.x).
 pub fn default_management_key(algorithm: ManagementKeyAlgorithm) -> ManagementKey {
     ManagementKey::from_bytes(algorithm, &DEFAULT_MANAGEMENT_KEY)
         .expect("the default management key is 24 bytes")
@@ -793,7 +793,7 @@ pub fn decrypt<E>(
     )
 }
 
-/// Derive a raw ECDH/X25519 shared secret (no KDF); the peer encoding is
+/// Derive a raw ECDH, X25519 or X448 shared secret (no KDF). The peer encoding is
 /// validated against the algorithm before any I/O.
 pub fn derive<E>(
     profile: &DeviceProfile,
@@ -819,8 +819,28 @@ pub fn decapsulate<E>(
     access: piv::Access,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<SecretBytes, PivError<E>> {
+    decapsulate_with_algorithm(
+        profile,
+        slot,
+        Algorithm::MlKem768,
+        ciphertext,
+        access,
+        exchange,
+    )
+}
+
+/// Decapsulate an ML-KEM ciphertext using the slot's algorithm and return a
+/// zeroized 32-byte shared secret. See [`decapsulate`] for implicit rejection.
+pub fn decapsulate_with_algorithm<E>(
+    profile: &DeviceProfile,
+    slot: Slot,
+    algorithm: Algorithm,
+    ciphertext: SecretBytes,
+    access: piv::Access,
+    exchange: &mut Exchange<'_, E>,
+) -> Result<SecretBytes, PivError<E>> {
     run(
-        piv::decapsulate(profile, slot, ciphertext, access, options()),
+        piv::decapsulate_with_algorithm(profile, slot, algorithm, ciphertext, access, options()),
         exchange,
     )
 }
@@ -975,7 +995,7 @@ pub fn generate_keys_with_progress<E, C>(
 // --- Host-side signing for certificates/CSRs ---------------------------------
 
 /// Hash and (for RSA) pad `message`, sign it with the slot key, and return
-/// the signature in certificate encoding (raw RSA / DER ECDSA / raw Ed25519).
+/// the signature in certificate encoding (e.g. DER ECDSA or raw EdDSA).
 pub fn sign_message<E>(
     profile: &DeviceProfile,
     slot: Slot,
@@ -985,6 +1005,9 @@ pub fn sign_message<E>(
     access: piv::Access,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<Vec<u8>, PivError<E>> {
+    if let Some(error) = crate::x509::non_signing_key_error(algorithm) {
+        return Err(error.into());
+    }
     let signature = match algorithm {
         Algorithm::Rsa1024 | Algorithm::Rsa2048 | Algorithm::Rsa3072 | Algorithm::Rsa4096 => {
             let width = match algorithm {
@@ -1042,27 +1065,23 @@ pub fn sign_message<E>(
             ),
             exchange,
         )?,
-        // Pure ML-DSA-65 with the firmware's hardcoded empty context.
-        Algorithm::MlDsa65 => run(
-            sign_streaming(
-                profile,
-                slot,
-                StreamingSignInput::MlDsa65(SecretBytes::new(message.to_vec())),
-                access,
-                options(),
-            ),
-            exchange,
-        )?,
-        Algorithm::X25519 => {
-            return Err(PivError::X509(crate::x509::X509Error::NotSigning("X25519")))
+        // Pure signing modes use an empty context.
+        Algorithm::Ed448 | Algorithm::MlDsa44 | Algorithm::MlDsa65 | Algorithm::MlDsa87 => {
+            let message = SecretBytes::new(message.to_vec());
+            let input = match algorithm {
+                Algorithm::Ed448 => StreamingSignInput::Ed448Randomized(message),
+                Algorithm::MlDsa44 => StreamingSignInput::MlDsa44(message),
+                Algorithm::MlDsa65 => StreamingSignInput::MlDsa65(message),
+                Algorithm::MlDsa87 => StreamingSignInput::MlDsa87(message),
+                _ => unreachable!(),
+            };
+            run(
+                sign_streaming(profile, slot, input, access, options()),
+                exchange,
+            )?
         }
-        Algorithm::MlKem768 => {
-            return Err(PivError::X509(crate::x509::X509Error::NotSigning(
-                "ML-KEM-768",
-            )))
-        }
+        _ => return Err(crate::x509::X509Error::UnsupportedAlgorithm.into()),
     };
-    // EC signatures arrive as DER already; RSA/Ed25519 are raw.
     Ok(signature.as_bytes().to_vec())
 }
 
@@ -2607,44 +2626,70 @@ mod tests {
     }
 
     #[test]
-    fn decapsulate_chained_transcript() {
-        // Mirrored from canokey-piv's decapsulate.rs: 7C { 82 empty, 81
-        // ciphertext } chained in 255-byte frames with CLA 0x10.
-        let mut payload = hex("7c820446820081820440");
-        payload.extend([0x42; 1088]);
-        let chunks: Vec<&[u8]> = payload.chunks(255).collect();
-        let mut transcript: Vec<(Vec<u8>, Vec<u8>)> = vec![(SELECT.to_vec(), OK.to_vec())];
-        for (index, chunk) in chunks.iter().enumerate() {
-            let last = index == chunks.len() - 1;
-            let mut frame = vec![
-                if last { 0 } else { 0x10 },
-                0x87,
-                0x57,
-                0x9d,
-                chunk.len() as u8,
-            ];
-            frame.extend_from_slice(chunk);
-            let response = if last {
-                let mut r = tlv(&[0x7c], &tlv(&[0x82], &[0x24; 32]));
-                r.extend(OK);
-                r
+    fn decapsulation_uses_the_firmware_ciphertext_tag() {
+        let mut observed = DeviceObservations::new(b"4.0.0".to_vec());
+        observed.piv_version = Some(PivApplicationVersion([6, 0, 0]));
+        observed.algorithm_config = Some(
+            AlgorithmConfig::parse(&[
+                1, 0xe0, 5, 0x16, 0xe1, 0x53, 0x15, 0x54, 0xe3, 0xe6, 0xe2, 0xe5, 0xe8, 0xe9, 0xe4,
+                0xe7,
+            ])
+            .unwrap(),
+        );
+        let firmware_4 = DeviceProfile::from_observations(observed).unwrap();
+        // IDs and ciphertext tags from canokey-piv's decapsulation fixtures.
+        for (profile, algorithm, id, tag, len) in [
+            (profile("3.1.0"), Algorithm::MlKem768, 0x57, 0x81, 1088),
+            (firmware_4, Algorithm::MlKem512, 0xe5, 0x86, 768),
+        ] {
+            let ciphertext = vec![0x42; len];
+            let mut fields = tlv(&[0x82], &[]);
+            fields.extend(tlv(&[tag], &ciphertext));
+            let payload = tlv(&[0x7c], &fields);
+            let mut script = Script::new(&[(SELECT, OK)]);
+            let mut chunks = payload.chunks(255).peekable();
+            while let Some(chunk) = chunks.next() {
+                let last = chunks.peek().is_none();
+                let mut command = vec![
+                    if last { 0 } else { 0x10 },
+                    0x87,
+                    id,
+                    0x9d,
+                    chunk.len() as u8,
+                ];
+                command.extend_from_slice(chunk);
+                let mut response = if last {
+                    tlv(&[0x7c], &tlv(&[0x82], &[0x24; 32]))
+                } else {
+                    Vec::new()
+                };
+                response.extend(OK);
+                script.transcript.push_back((command, response));
+            }
+            let ciphertext = SecretBytes::new(ciphertext);
+            let mut exchange = |command: &[u8]| script.exchange(command);
+            let shared = if algorithm == Algorithm::MlKem768 {
+                decapsulate(
+                    &profile,
+                    Slot::KeyManagement,
+                    ciphertext,
+                    Access::None,
+                    &mut exchange,
+                )
             } else {
-                OK.to_vec()
-            };
-            transcript.push((frame, response));
+                decapsulate_with_algorithm(
+                    &profile,
+                    Slot::KeyManagement,
+                    algorithm,
+                    ciphertext,
+                    Access::None,
+                    &mut exchange,
+                )
+            }
+            .unwrap();
+            assert_eq!(shared.as_bytes(), &[0x24; 32]);
+            assert!(script.transcript.is_empty());
         }
-        let mut script = Script::new(&[]);
-        script.transcript = transcript.into();
-        let secret = decapsulate(
-            &profile("3.1.0"),
-            Slot::KeyManagement,
-            SecretBytes::new(vec![0x42; 1088]),
-            piv::Access::None,
-            &mut |c| script.exchange(c),
-        )
-        .unwrap();
-        assert_eq!(secret.as_bytes(), &[0x24; 32]);
-        assert!(script.transcript.is_empty());
     }
 
     #[test]

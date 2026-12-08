@@ -44,10 +44,10 @@ ckman\-piv\-decrypt(1)
 Perform the raw RSA private operation on a ciphertext (the output is still padded; unpadding is the caller\*(Aqs job)
 .TP
 ckman\-piv\-derive(1)
-Derive a raw ECDH/X25519 shared secret with a slot\*(Aqs key (no KDF)
+Derive a raw ECDH, X25519 or X448 shared secret (no KDF)
 .TP
 ckman\-piv\-decapsulate(1)
-Decapsulate an ML\-KEM\-768 ciphertext with a slot\*(Aqs key
+Decapsulate an ML\-KEM ciphertext with a slot\*(Aqs key
 .TP
 ckman\-piv\-agree\-sm2(1)
 Run an SM2 key agreement with a slot\*(Aqs key (firmware runs the SM2 KDF)

@@ -56,7 +56,7 @@ enum Material {
         dq: Zeroizing<Vec<u8>>,
         qinv: Zeroizing<Vec<u8>>,
     },
-    /// EC scalar, Ed25519 seed or X25519 private bytes (algorithm implied by
+    /// EC scalar or seed-based private bytes (algorithm implied by
     /// the surrounding [`ImportedKey`]).
     Ec(Zeroizing<Vec<u8>>),
 }
@@ -103,8 +103,14 @@ impl ImportedKey {
             Material::Ec(bytes) => match self.algorithm {
                 Algorithm::Ed25519 => PrivateKeyMaterial::ed25519_seed(bytes),
                 Algorithm::X25519 => PrivateKeyMaterial::x25519_key(bytes),
+                Algorithm::Ed448 => PrivateKeyMaterial::ed448_seed(bytes),
+                Algorithm::X448 => PrivateKeyMaterial::x448_key(bytes),
+                Algorithm::MlDsa44 => PrivateKeyMaterial::mldsa44_seed(bytes),
                 Algorithm::MlDsa65 => PrivateKeyMaterial::mldsa65_seed(bytes),
+                Algorithm::MlDsa87 => PrivateKeyMaterial::mldsa87_seed(bytes),
+                Algorithm::MlKem512 => PrivateKeyMaterial::mlkem512_seed(bytes),
                 Algorithm::MlKem768 => PrivateKeyMaterial::mlkem768_seed(bytes),
+                Algorithm::MlKem1024 => PrivateKeyMaterial::mlkem1024_seed(bytes),
                 _ => PrivateKeyMaterial::ec_scalar(self.algorithm, bytes),
             }
             .map_err(|_| KeyError::Encoding),
@@ -299,7 +305,23 @@ fn from_ec_private(
     Ok(imported)
 }
 
-/// Seed-based PKCS#8: RFC 8410 Curve25519 keys and ML-DSA/ML-KEM
+fn seed_key_algorithm(oid: &str) -> Result<Algorithm, KeyError> {
+    Ok(match oid {
+        "1.3.101.110" => Algorithm::X25519,
+        "1.3.101.111" => Algorithm::X448,
+        "1.3.101.112" => Algorithm::Ed25519,
+        "1.3.101.113" => Algorithm::Ed448,
+        "2.16.840.1.101.3.4.3.17" => Algorithm::MlDsa44,
+        "2.16.840.1.101.3.4.3.18" => Algorithm::MlDsa65,
+        "2.16.840.1.101.3.4.3.19" => Algorithm::MlDsa87,
+        "2.16.840.1.101.3.4.4.1" => Algorithm::MlKem512,
+        "2.16.840.1.101.3.4.4.2" => Algorithm::MlKem768,
+        "2.16.840.1.101.3.4.4.3" => Algorithm::MlKem1024,
+        _ => return Err(KeyError::Unsupported),
+    })
+}
+
+/// Seed-based PKCS#8: RFC 8410 keys and ML-DSA/ML-KEM
 /// seed-only or seed-and-expanded-key forms. Legacy raw/wrapped seeds are
 /// also accepted. Expanded-only PQ keys cannot be imported as card seeds.
 fn from_seed_oid(
@@ -307,36 +329,35 @@ fn from_seed_oid(
     private_key: &[u8],
     public_key: Option<&[u8]>,
 ) -> Result<ImportedKey, KeyError> {
-    let (algorithm, width) = match oid {
-        "1.3.101.112" => (Algorithm::Ed25519, 32),
-        "1.3.101.110" => (Algorithm::X25519, 32),
-        "2.16.840.1.101.3.4.3.18" => (Algorithm::MlDsa65, 32),
-        "2.16.840.1.101.3.4.4.2" => (Algorithm::MlKem768, 64),
-        _ => return Err(KeyError::Unsupported),
+    let algorithm = seed_key_algorithm(oid)?;
+    let width = match algorithm {
+        Algorithm::Ed25519 | Algorithm::X25519 => Some(32),
+        Algorithm::Ed448 => Some(57),
+        Algorithm::X448 => Some(56),
+        _ => None,
     };
-    let seed = if matches!(algorithm, Algorithm::MlDsa65 | Algorithm::MlKem768) {
-        pq::seed(algorithm, private_key, public_key)?
-    } else {
+    let seed = if let Some(width) = width {
         // Preserve every legacy raw seed, including ones that happen to
         // look like a complete shorter DER OCTET STRING.
-        if private_key.len() == width {
+        let seed = if private_key.len() == width {
             private_key
         } else {
             OctetStringRef::from_der(private_key)
                 .map_err(|_| KeyError::Encoding)?
                 .as_bytes()
+        };
+        if seed.len() != width {
+            return Err(KeyError::Encoding);
         }
-    };
-    if seed.len() != width {
-        return Err(KeyError::Encoding);
-    }
-    if matches!(algorithm, Algorithm::Ed25519 | Algorithm::X25519) {
         if let Some(public) = public_key {
-            if public != seed_public_key(algorithm, seed)? {
+            if !seed_matches_public_key(algorithm, seed, public)? {
                 return Err(KeyError::Encoding);
             }
         }
-    }
+        seed
+    } else {
+        pq::seed(algorithm, private_key, public_key)?
+    };
     Ok(ImportedKey {
         algorithm,
         material: Material::Ec(Zeroizing::new(seed.to_vec())),
@@ -394,7 +415,32 @@ fn from_pkcs8(der_bytes: &[u8]) -> Result<ImportedKey, KeyError> {
     }
 }
 
-fn seed_public_key(algorithm: Algorithm, seed: &[u8]) -> Result<[u8; 32], KeyError> {
+fn seed_matches_public_key(
+    algorithm: Algorithm,
+    seed: &[u8],
+    public: &[u8],
+) -> Result<bool, KeyError> {
+    use ed448_goldilocks_plus::{MontgomeryPoint, Scalar, SigningKey};
+    match algorithm {
+        Algorithm::Ed448 => {
+            let key = SigningKey::try_from(seed).map_err(|_| KeyError::Encoding)?;
+            return Ok(public == key.verifying_key().as_bytes());
+        }
+        Algorithm::X448 => {
+            let mut bytes =
+                Zeroizing::new(<[u8; 56]>::try_from(seed).map_err(|_| KeyError::Encoding)?);
+            // RFC 7748 decodeScalar448 before multiplying the base point.
+            bytes[0] &= 0xfc;
+            bytes[55] |= 0x80;
+            let scalar = Zeroizing::new(Scalar::from_bytes(&bytes));
+            return Ok(public == (&MontgomeryPoint::GENERATOR * &*scalar).as_bytes());
+        }
+        _ => {}
+    }
+    Ok(public == curve25519_public_key(algorithm, seed)?)
+}
+
+fn curve25519_public_key(algorithm: Algorithm, seed: &[u8]) -> Result<[u8; 32], KeyError> {
     use sha2::Digest;
     let scalar: Zeroizing<[u8; 32]> =
         Zeroizing::new(seed.try_into().map_err(|_| KeyError::Encoding)?);
@@ -660,11 +706,7 @@ fn parse_public_key_encoding(input: &[u8]) -> Result<ImportedPublicKey, KeyError
                 _ => return Err(KeyError::Unsupported),
             }
         }
-        "1.3.101.112" => Algorithm::Ed25519,
-        "1.3.101.110" => Algorithm::X25519,
-        "2.16.840.1.101.3.4.3.18" => Algorithm::MlDsa65,
-        "2.16.840.1.101.3.4.4.2" => Algorithm::MlKem768,
-        _ => return Err(KeyError::Unsupported),
+        _ => seed_key_algorithm(&oid)?,
     };
     Ok(ImportedPublicKey {
         algorithm,
@@ -748,8 +790,14 @@ fn canonical_spki_fields(
         _ => {
             let width = match algorithm {
                 Algorithm::Ed25519 | Algorithm::X25519 => 32,
+                Algorithm::Ed448 => 57,
+                Algorithm::X448 => 56,
+                Algorithm::MlDsa44 => 1312,
                 Algorithm::MlDsa65 => 1952,
+                Algorithm::MlDsa87 => 2592,
+                Algorithm::MlKem512 => 800,
                 Algorithm::MlKem768 => 1184,
+                Algorithm::MlKem1024 => 1568,
                 _ => return Err(KeyError::Unsupported),
             };
             if info.algorithm.parameters.is_some() || bytes.len() != width {
@@ -1297,7 +1345,7 @@ mod extended_tests {
             let seed = hex(seed);
             let public = hex(public);
             assert_eq!(
-                seed_public_key(algorithm, &seed).unwrap().as_slice(),
+                curve25519_public_key(algorithm, &seed).unwrap().as_slice(),
                 public
             );
             let wrapped = OctetStringRef::new(&seed).unwrap().to_der().unwrap();

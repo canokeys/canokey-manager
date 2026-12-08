@@ -114,43 +114,36 @@ pub fn rsa_pkcs1v15_encode(
 }
 
 /// Signature algorithm identifier for a key algorithm and hash.
-/// Ed25519 takes no hash (PureEdDSA).
+/// Pure EdDSA and ML-DSA take no external hash.
 pub fn signature_algorithm(
     key: Algorithm,
     hash: Option<HashAlgorithm>,
 ) -> Result<AlgorithmIdentifier, X509Error> {
+    if let Some(error) = non_signing_key_error(key) {
+        return Err(error);
+    }
     let oid = match (key, hash) {
         (Algorithm::Ed25519, None) => "1.3.101.112",
+        (Algorithm::Ed448, None) => "1.3.101.113",
         // SM2 signs SM3(ZA || M); no hash parameter.
         (Algorithm::Sm2, None) => "1.2.156.10197.1.501",
-        // ML-DSA-65, empty context; parameters are absent by definition.
+        // Pure ML-DSA with empty context and absent parameters.
+        (Algorithm::MlDsa44, None) => "2.16.840.1.101.3.4.3.17",
         (Algorithm::MlDsa65, None) => "2.16.840.1.101.3.4.3.18",
-        (Algorithm::X25519 | Algorithm::MlKem768, _) => {
-            return Err(X509Error::NotSigning(if key == Algorithm::X25519 {
-                "X25519"
-            } else {
-                "ML-KEM-768"
-            }))
-        }
-        (Algorithm::EccP521 | Algorithm::Secp256k1, h) => {
-            match h.ok_or(X509Error::UnsupportedHash)? {
-                HashAlgorithm::Sha256 => "1.2.840.10045.4.3.2",
-                HashAlgorithm::Sha384 => "1.2.840.10045.4.3.3",
-                HashAlgorithm::Sha512 => "1.2.840.10045.4.3.4",
-            }
-        }
+        (Algorithm::MlDsa87, None) => "2.16.840.1.101.3.4.3.19",
+        (
+            Algorithm::EccP256 | Algorithm::EccP384 | Algorithm::EccP521 | Algorithm::Secp256k1,
+            h,
+        ) => match h.ok_or(X509Error::UnsupportedHash)? {
+            HashAlgorithm::Sha256 => "1.2.840.10045.4.3.2",
+            HashAlgorithm::Sha384 => "1.2.840.10045.4.3.3",
+            HashAlgorithm::Sha512 => "1.2.840.10045.4.3.4",
+        },
         (Algorithm::Rsa1024 | Algorithm::Rsa2048 | Algorithm::Rsa3072 | Algorithm::Rsa4096, h) => {
             match h.ok_or(X509Error::UnsupportedHash)? {
                 HashAlgorithm::Sha256 => "1.2.840.113549.1.1.11",
                 HashAlgorithm::Sha384 => "1.2.840.113549.1.1.12",
                 HashAlgorithm::Sha512 => "1.2.840.113549.1.1.13",
-            }
-        }
-        (Algorithm::EccP256 | Algorithm::EccP384, h) => {
-            match h.ok_or(X509Error::UnsupportedHash)? {
-                HashAlgorithm::Sha256 => "1.2.840.10045.4.3.2",
-                HashAlgorithm::Sha384 => "1.2.840.10045.4.3.3",
-                HashAlgorithm::Sha512 => "1.2.840.10045.4.3.4",
             }
         }
         _ => return Err(X509Error::UnsupportedAlgorithm),
@@ -168,6 +161,17 @@ pub fn signature_algorithm(
             parameters: None,
         },
     })
+}
+
+pub(crate) fn non_signing_key_error(algorithm: Algorithm) -> Option<X509Error> {
+    Some(X509Error::NotSigning(match algorithm {
+        Algorithm::X25519 => "X25519",
+        Algorithm::X448 => "X448",
+        Algorithm::MlKem512 => "ML-KEM-512",
+        Algorithm::MlKem768 => "ML-KEM-768",
+        Algorithm::MlKem1024 => "ML-KEM-1024",
+        _ => return None,
+    }))
 }
 
 const NAME_ATTRIBUTES: [(&str, &str); 11] = [

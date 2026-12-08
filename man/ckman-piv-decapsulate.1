@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH ckman-piv-decapsulate 1  ckman 
 .SH NAME
-ckman\-piv\-decapsulate \- Decapsulate an ML\-KEM\-768 ciphertext with a slot\*(Aqs key
+ckman\-piv\-decapsulate \- Decapsulate an ML\-KEM ciphertext with a slot\*(Aqs key
 .SH SYNOPSIS
 \fBckman\-piv\-decapsulate\fR [\fB\-P\fR|\fB\-\-pin\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fISLOT\fR> <\fICIPHERTEXT\fR> <\fIOUTPUT\fR> 
 .SH DESCRIPTION
-Decapsulate an ML\-KEM\-768 ciphertext with a slot\*(Aqs key
+Decapsulate an ML\-KEM ciphertext with a slot\*(Aqs key
 .SH OPTIONS
 .TP
 \fB\-P\fR, \fB\-\-pin\fR \fI<PIN>\fR
@@ -16,10 +16,10 @@ PIN code (prompted when needed)
 Print help
 .TP
 <\fISLOT\fR>
-PIV slot holding an ML\-KEM\-768 key
+PIV slot holding an ML\-KEM\-512, ML\-KEM\-768 or ML\-KEM\-1024 key
 .TP
 <\fICIPHERTEXT\fR>
-File containing the 1088\-byte ciphertext (\*(Aq\-\*(Aq for stdin)
+File containing the ciphertext (768, 1088 or 1568 bytes, respectively) (\*(Aq\-\*(Aq for stdin)
 .TP
 <\fIOUTPUT\fR>
 File to write the 32\-byte shared secret to (\*(Aq\-\*(Aq for stdout). File permissions are restricted to 0600 on Unix

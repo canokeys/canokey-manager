@@ -2,27 +2,16 @@
 # OATH lifecycle: vendor serial and KeePassXC-style HMAC-SHA1
 # challenge-response from a PASS slot. DESTRUCTIVE: `config pass set` writes
 # the slot configuration. Requires CKMAN_DESTRUCTIVE=1 and a usbip test key.
-#
-# Both vendor commands are gated to the pinned 3.1 evidence
-# (oath-challenge-response); the script reports UNSUPPORTED and passes on
-# older firmware.
 set -euo pipefail
-
-: "${CKMAN_DESTRUCTIVE:?OATH lifecycle writes to the device; set CKMAN_DESTRUCTIVE=1}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 work_dir="$(mktemp -d)"
 trap 'rm -rf "$work_dir"' EXIT
 
-# compat/run invokes this script directly (not via smoke.sh), so it provides
-# its own scratch dir and normalized version, like smoke.sh.
 export CANOKEY_USBIP_WORK_DIR="$work_dir"
-export CANOKEY_FIRMWARE_VERSION_NORMALIZED
-CANOKEY_FIRMWARE_VERSION_NORMALIZED="$(
-  "$script_dir/firmware.sh" normalize "$CANOKEY_FIRMWARE_VERSION"
-)"
 
 source "$script_dir/lib.sh"
+require_destructive
 
 HMAC_KEY="00112233445566778899aabbccddeeff00112233"
 CHALLENGE="00112233445566778899"

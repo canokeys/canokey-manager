@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-# Read-only smoke lifecycle: safe to run against real hardware. Verifies
-# device identity and that every applet answers its info command.
+# Check the virtual key's identity and applet status.
 set -euo pipefail
-
-if [[ -z "${CANOKEY_USBIP:-}" && "${CANOKEY_TEST_PRIVATE_IFD:-}" != 1 ]]; then
-  echo "ERROR: this test requires canokey-usbip or an isolated private test IFD" >&2
-  exit 1
-fi
-: "${CANOKEY_PCSC_READER:?canokey-usbip did not expose a PC/SC reader}"
-: "${CANOKEY_FIRMWARE_VERSION:?canokey-usbip did not expose a firmware version}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 work_dir="$(mktemp -d)"
@@ -17,11 +9,6 @@ trap 'rm -rf "$work_dir"' EXIT
 export CANOKEY_USBIP_WORK_DIR="$work_dir"
 
 source "$script_dir/lib.sh"
-
-export CANOKEY_FIRMWARE_VERSION_NORMALIZED
-CANOKEY_FIRMWARE_VERSION_NORMALIZED="$(
-  "$script_dir/firmware.sh" normalize "$CANOKEY_FIRMWARE_VERSION"
-)"
 
 section "ckman info"
 device_info="$("${CKMAN[@]}" info)"
@@ -106,15 +93,14 @@ check_fido_info() {
   local output
   output="$("${CKMAN[@]}" fido info)"
   printf '%s\n' "$output"
-  # Historical CanoKey SM2 -48 must not become IANA ML-DSA-44; the newer
-  # default -54 must also be recognized. Exit status alone missed both bugs.
-  if grep -Eq 'MlDsa44|Unknown\(-54\)' <<<"$output"; then
-    echo "ERROR: CanoKey SM2 algorithm was misidentified" >&2
-    return 1
-  fi
   if [[ "$CANOKEY_FIRMWARE_VERSION_NORMALIZED" == 4.0.0 ]]; then
     grep -Fq 'SM2 (COSE -54, CanoKey ID)' <<<"$output"
-    grep -Fq 'MlDsa65' <<<"$output"
+    for algorithm in Es384 Ed448 MlDsa44 MlDsa65 MlDsa87; do
+      grep -Fq "$algorithm" <<<"$output"
+    done
+  elif grep -Eq 'MlDsa44|Unknown\(-54\)' <<<"$output"; then
+    echo "ERROR: CanoKey SM2 algorithm was misidentified" >&2
+    return 1
   fi
   case "$CANOKEY_FIRMWARE_VERSION_NORMALIZED" in
     3.*|4.*)

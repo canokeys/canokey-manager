@@ -300,6 +300,8 @@ pub enum KeyAlgorithmArg {
     Secp256k1,
     Ed25519,
     X25519,
+    Ed448,
+    X448,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
@@ -362,6 +364,8 @@ fn algorithm_of(arg: KeyAlgorithmArg) -> openpgp::Algorithm {
         KeyAlgorithmArg::Secp256k1 => Algorithm::Secp256k1,
         KeyAlgorithmArg::Ed25519 => Algorithm::Ed25519,
         KeyAlgorithmArg::X25519 => Algorithm::X25519,
+        KeyAlgorithmArg::Ed448 => Algorithm::Ed448,
+        KeyAlgorithmArg::X448 => Algorithm::X448,
     }
 }
 
@@ -539,6 +543,8 @@ fn attributes_name(attributes: Option<&[u8]>) -> String {
                 [0x2b, 0x81, 4, 0, 10] => "SECP256K1".to_string(),
                 [0x2b, 6, 1, 4, 1, 0xda, 0x47, 15, 1] => "ED25519".to_string(),
                 [0x2b, 6, 1, 4, 1, 0x97, 0x55, 1, 5, 1] => "X25519".to_string(),
+                [0x2b, 0x65, 0x71] => "ED448".to_string(),
+                [0x2b, 0x65, 0x6f] => "X448".to_string(),
                 other => format!("unknown ({})", super_hex(other)),
             }
         }
@@ -1080,10 +1086,12 @@ fn validate_import_algorithm(
             | Algorithm::Secp256k1
             | Algorithm::Ed25519
             | Algorithm::X25519
+            | Algorithm::Ed448
+            | Algorithm::X448
     );
     if !supported
-        || (slot == Slot::Decryption && actual == Algorithm::Ed25519)
-        || (slot != Slot::Decryption && actual == Algorithm::X25519)
+        || (slot == Slot::Decryption && matches!(actual, Algorithm::Ed25519 | Algorithm::Ed448))
+        || (slot != Slot::Decryption && matches!(actual, Algorithm::X25519 | Algorithm::X448))
     {
         return Err("private key algorithm is not supported in this OpenPGP slot".into());
     }

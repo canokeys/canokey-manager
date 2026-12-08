@@ -21,7 +21,7 @@ import time
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, mldsa, mlkem, padding, rsa, utils, x25519, x448
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography.hazmat.primitives.serialization import pkcs12
@@ -254,6 +254,7 @@ class Suite:
                 key.public_key().verify(signature, message, ec.ECDSA(hashes.SHA256()))
             else:
                 key.public_key().verify(signature, message)
+        self.piv_4_algorithms(management, pin)
         format_key = ec.generate_private_key(ec.SECP256R1())
         rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         formats = [
@@ -342,6 +343,55 @@ class Suite:
                     [('Enter PIN (to unlock the stored management key): ', DEFAULT_ADMIN_PIN)])
         self.reset('piv')
 
+    def piv_4_algorithms(self, management, pin):
+        public_file = self.work / 'piv-4-public.pem'
+        imported_file = self.work / 'piv-4-import.pem'
+        exported_file = self.work / 'piv-4-export.pem'
+        message_file, signature_file = self.work / 'piv-4-message', self.work / 'piv-4-signature'
+        message = b'ckman 4.0 signature' * 40
+        message_file.write_bytes(message)
+
+        def import_key(slot, algorithm, key):
+            imported_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                      serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            self.run(f'PIV {algorithm} import', 'piv', 'keys', 'import', slot, imported_file,
+                     *management, input=b'yes\n')
+            self.run(f'PIV {algorithm} imported public export', 'piv', 'keys', 'export', slot, exported_file)
+            expected = key.public_key().public_bytes(serialization.Encoding.DER,
+                                                     serialization.PublicFormat.SubjectPublicKeyInfo)
+            actual = serialization.load_pem_public_key(exported_file.read_bytes())
+            assert actual.public_bytes(serialization.Encoding.DER,
+                                       serialization.PublicFormat.SubjectPublicKeyInfo) == expected
+
+        for algorithm, key_type in [('ed448', ed448.Ed448PrivateKey),
+                                    ('ml-dsa44', mldsa.MLDSA44PrivateKey),
+                                    ('ml-dsa87', mldsa.MLDSA87PrivateKey)]:
+            self.run(f'PIV {algorithm} generate', 'piv', 'keys', 'generate', '9c', public_file,
+                     '-a', algorithm, *management, input=b'yes\n')
+            generated = serialization.load_pem_public_key(public_file.read_bytes())
+            self.run(f'PIV {algorithm} generated sign', 'piv', 'sign', '9c', message_file, signature_file, *pin)
+            generated.verify(signature_file.read_bytes(), message)
+            key = key_type.generate()
+            import_key('9c', algorithm, key)
+            self.run(f'PIV {algorithm} imported sign', 'piv', 'sign', '9c', message_file, signature_file, *pin)
+            key.public_key().verify(signature_file.read_bytes(), message)
+
+        key = x448.X448PrivateKey.generate()
+        import_key('9d', 'x448', key)
+        peer = x448.X448PrivateKey.generate()
+        peer_file, shared_file = self.work / 'piv-4-peer', self.work / 'piv-4-shared'
+        peer_file.write_bytes(peer.public_key().public_bytes_raw())
+        self.run('PIV X448 derive', 'piv', 'derive', '9d', peer_file, shared_file, *pin)
+        assert shared_file.read_bytes() == peer.exchange(key.public_key())
+
+        key = mlkem.MLKEM1024PrivateKey.generate()
+        import_key('9d', 'ml-kem1024', key)
+        shared, ciphertext = key.public_key().encapsulate()
+        peer_file.write_bytes(ciphertext)
+        self.run('PIV ML-KEM-1024 decapsulate', 'piv', 'decapsulate', '9d', peer_file, shared_file, *pin)
+        assert shared_file.read_bytes() == shared
+        self.run('PIV key management slot cleanup', 'piv', 'keys', 'delete', '9d', *management)
+
     def openpgp(self):
         self.reset('openpgp')
         admin = ['--admin-pin', DEFAULT_PGP_ADMIN_PIN]
@@ -354,13 +404,14 @@ class Suite:
         self.run('OpenPGP retry restoration', 'openpgp', 'access', 'set-retries', '3', '3', '3', '--force', *admin)
         for policy in ['always', 'once']:
             self.run(f'OpenPGP signature policy {policy}', 'openpgp', 'access', 'set-signature-policy', policy, *admin)
-        for role, key in [('sig', ed25519.Ed25519PrivateKey.generate()),
-                          ('dec', x25519.X25519PrivateKey.generate()),
-                          ('aut', ec.generate_private_key(ec.SECP256R1()))]:
+        for role, algorithm, key in [('sig', 'ed448', ed448.Ed448PrivateKey.generate()),
+                                     ('dec', 'x448', x448.X448PrivateKey.generate()),
+                                     ('sig', 'ed25519', ed25519.Ed25519PrivateKey.generate()),
+                                     ('dec', 'x25519', x25519.X25519PrivateKey.generate()),
+                                     ('aut', 'ecc-p256', ec.generate_private_key(ec.SECP256R1()))]:
             private_file = self.work / f'pgp-{role}.pem'
             private_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
                                       serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-            algorithm = {'sig': 'ed25519', 'dec': 'x25519', 'aut': 'ecc-p256'}[role]
             self.run(f'OpenPGP {role} import', 'openpgp', 'keys', 'import', role, private_file,
                      '--algorithm', algorithm, *admin)
             public_file = self.work / f'pgp-{role}-public.pem'
@@ -382,7 +433,7 @@ class Suite:
                     signature = utils.encode_dss_signature(int.from_bytes(signature[:width], 'big'), int.from_bytes(signature[width:], 'big'))
                     key.public_key().verify(signature, message, ec.ECDSA(hashes.SHA256()))
                 else:
-                    peer = x25519.X25519PrivateKey.generate()
+                    peer = x448.X448PrivateKey.generate() if algorithm == 'x448' else x25519.X25519PrivateKey.generate()
                     point = peer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
                     assert card.command(0x2A, 0x80, 0x86, tlv(0xA6, tlv(0x7F49, tlv(0x86, point)))) == peer.exchange(key.public_key())
             self.cases.append(f'OpenPGP {role} independent private operation')
@@ -417,7 +468,7 @@ class Suite:
                     generated.verify(utils.encode_dss_signature(int.from_bytes(signature[:32], 'big'),
                         int.from_bytes(signature[32:], 'big')), message, ec.ECDSA(hashes.SHA256()))
                 else:
-                    peer = x25519.X25519PrivateKey.generate()
+                    peer = x448.X448PrivateKey.generate() if algorithm == 'x448' else x25519.X25519PrivateKey.generate()
                     point = peer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
                     assert card.command(0x2A, 0x80, 0x86, tlv(0xA6, tlv(0x7F49, tlv(0x86, point)))) == peer.exchange(generated)
         for policy in ['once', 'always']:
@@ -444,7 +495,21 @@ class Suite:
 
     def fido(self):
         from fido2.ctap2 import Ctap2, ClientPin, PinProtocolV2
-        from fido2.pcsc import CtapPcscDevice
+        from fido2.pcsc import AID_FIDO, CtapPcscDevice
+
+        class CanoKeyUsbCtapDevice(CtapPcscDevice):
+            def connect(self):
+                self.use_nfcctap_getresponse = False
+                super().connect()
+
+            def apdu_exchange(self, apdu, protocol=None):
+                # python-fido2 defaults to the NFC AID. Firmware 4.0 selects
+                # the private management AID over USB CCID.
+                select = b'\x00\xa4\x04\x00\x08' + AID_FIDO
+                if apdu.startswith(select):
+                    apdu = apdu[:5] + b'\xf0CANOFID' + apdu[len(select):]
+                return super().apdu_exchange(apdu, protocol)
+
         pin = '12345678'
         self.run('FIDO PIN set', 'fido', 'access', 'set-pin', '--new-pin', pin)
         self.run('FIDO PIN change', 'fido', 'access', 'change-pin', '--pin', pin, '--new-pin', '87654321')
@@ -454,7 +519,7 @@ class Suite:
                  '--pin', pin, '--new-pin', 'e\u0301abc')
         # An independent CTAP client uses the canonical spelling. A PIN set
         # with the unnormalized UTF-8 bytes cannot pass this check.
-        with CtapPcscDevice(Card(self.reader).connection, self.reader) as device:
+        with CanoKeyUsbCtapDevice(Card(self.reader).connection, self.reader) as device:
             client_pin = ClientPin(Ctap2(device), PinProtocolV2())
             client_pin.get_pin_token('éabc', ClientPin.PERMISSION.GET_ASSERTION, 'ckman-test.example')
         self.run('FIDO decomposed Unicode PIN verifies', 'fido', 'access', 'verify-pin', '--pin', 'e\u0301abc')
@@ -467,7 +532,7 @@ class Suite:
         pin = 'abcdefgh'
         self.run('FIDO always UV enable', 'fido', 'config', 'toggle-always-uv', '--pin', pin)
         self.run('FIDO always UV disable', 'fido', 'config', 'toggle-always-uv', '--pin', pin)
-        with CtapPcscDevice(Card(self.reader).connection, self.reader) as device:
+        with CanoKeyUsbCtapDevice(Card(self.reader).connection, self.reader) as device:
             ctap = Ctap2(device)
             client_pin = ClientPin(ctap, PinProtocolV2())
             rp = 'ckman-test.example'
