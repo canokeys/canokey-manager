@@ -122,4 +122,4 @@ packages and `pkg-config` before building.
 cargo install --path crates/ckman --locked
 ```
 
-[Contributor instructions](AGENTS.md) · [Release notes](release-notes/) · [Apache 2.0 license](LICENSE)
+[Contributor instructions](AGENTS.md) · [Release notes](release-notes/) · [Privacy policy](docs/privacy.md) · [Apache 2.0 license](LICENSE)
