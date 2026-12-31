@@ -5,6 +5,12 @@ use clap::{Parser, Subcommand};
 
 use crate::commands;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Medium {
+    Usb,
+    Nfc,
+}
+
 #[derive(Parser)]
 #[command(
     name = "ckman",
@@ -25,6 +31,10 @@ pub struct Cli {
         global = true
     )]
     pub reader: Option<String>,
+    /// Card link for the selected device. Use nfc for a contactless reader,
+    /// even when the reader itself connects over USB.
+    #[arg(long, value_enum, global = true)]
+    pub medium: Option<Medium>,
     /// Enable logging at the given verbosity level.
     #[arg(short = 'l', long, value_name = "LEVEL", global = true)]
     pub log_level: Option<tracing::Level>,
@@ -40,6 +50,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    /// Use PIV keys as OpenSSH signing identities.
+    Agent {
+        #[command(subcommand)]
+        command: commands::agent::AgentCommand,
+    },
     /// Show general information about the device.
     Info,
     /// List connected CanoKeys.
@@ -148,8 +164,12 @@ mod tests {
         // Global args must parse after the subcommand path.
         let cli = Cli::try_parse_from(["ckman", "oath", "info", "--device", "42"]).unwrap();
         assert_eq!(cli.device, Some(42));
-        let cli = Cli::try_parse_from(["ckman", "piv", "info", "--reader", "CanoKey"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "ckman", "piv", "info", "--reader", "CanoKey", "--medium", "nfc",
+        ])
+        .unwrap();
         assert_eq!(cli.reader.as_deref(), Some("CanoKey"));
+        assert!(matches!(cli.medium, Some(Medium::Nfc)));
         let cli = Cli::try_parse_from(["ckman", "--device", "7", "list"]).unwrap();
         assert_eq!(cli.device, Some(7));
         // --device and --reader still conflict.

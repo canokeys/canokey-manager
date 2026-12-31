@@ -34,7 +34,11 @@ ckman --help
 
 Use `--device SERIAL` with the decimal serial printed by `ckman list`, or
 `--reader NAME` to select a PC/SC reader. Put either option before the
-subcommand.
+subcommand. Specify the card link with `--medium usb` for a direct connection
+or `--medium nfc` for a contactless reader, even when that reader plugs into
+USB. For example, `ckman --reader "ACR" --medium nfc fido info` selects
+the standard NFC applet without searching for a USB HID key. Without an
+explicit link the PC/SC profile reports `Unknown`.
 
 | To | Run |
 | --- | --- |
@@ -47,26 +51,59 @@ subcommand.
 
 Add `--help` to any subcommand for its arguments. Prefer entering PINs,
 passwords and management keys at prompts where available. Values passed on
-the command line can appear in shell history and process listings. If you use
-`ckman oath access remember`, your OS keyring stores a device-bound OATH
-access key.
+the command line can appear in shell history and process listings.
+Persisting an OATH access key with `ckman oath access remember` requires
+a build with a native credential store. The default build uses memory only.
 
 ## Firmware compatibility
 
 Commands use the features supported by the connected key and its firmware.
-Run `ckman info` to check its firmware version.
+Run `ckman info` to check its model, card link and firmware. In `config info`,
+`unavailable` means the hardware lacks that feature. An available feature
+can be turned off.
+
+Whole-device reset requires a blocked Admin PIN and physical confirmation.
+Canary requires `--medium usb` and repeated touches. Air requires
+`--medium nfc` and a fresh NFC presentation. The same link restrictions
+apply to FIDO reset over PC/SC on 4.0.x. FIDO reset has its own ten-second
+power-on window and does not require a blocked Admin PIN.
 
 - **PIV on 4.0.x** supports Ed448 and ML-DSA-44/87 signatures, X448 key
   agreement, and ML-KEM-512/1024 decapsulation alongside ML-DSA-65 and
   ML-KEM-768. Availability of configurable algorithms depends on the key's
-  PIV configuration.
+  PIV configuration. Use 6–8 ASCII digits for the PIN. PIN retries are
+  limited to 10 and PUK retries to 15. On 3.1.x both limits are 15.
 - **OpenPGP on 4.0.x** supports Ed448 in signing and authentication slots and
   X448 in the decryption slot.
 - **FIDO2** uses USB HID by default. Use `--reader NAME` to select CCID.
   `ckman fido info` lists the algorithms the key advertises.
   [How to read SM2 algorithm names](docs/fido-sm2.md)
 - **OATH on 3.1.x and 4.0.x** supports `ckman oath challenge-response` for a
-  PASS slot configured for HMAC-SHA1, as used by KeePassXC.
+  PASS slot configured for HMAC-SHA1, as used by KeePassXC. Air can
+  calculate OATH codes but has no PASS slots.
+
+On 4.0.x, `oath accounts add` and `uri` require `--overwrite` to replace a
+same-name credential. Adding `--force` skips the replacement prompt.
+Replacement resets the secret, counter and properties. PASS bindings can
+be lost even if the write fails. Rebind them with `oath accounts set-default`.
+For an increasing TOTP credential, wait for the next time step before
+requesting another code.
+
+## OpenSSH signatures
+
+On macOS and Linux, use PIV slots as Ed25519, NIST ECDSA or RSA-SHA2
+identities. For example, `ckman agent run --identity 9a -- ssh-add -L`
+exports the SSH public line for slot 9a. On firmware 4.0.x, pair
+ML-DSA-44 with Ed25519 or ML-DSA-87 with P-384. Repeat `--identity`
+to combine independent keys, e.g. `--identity 9a+9c --identity 82`.
+
+Use `ckman agent install --identity 9a+9c` to enroll a card once and
+activate the agent on demand via launchd or systemd. A cached agent can
+list keys while the device is absent and waits for it when signing.
+Manage identities with `agent list`, `add`, `remove`, `export` and `update`.
+Use `--certificate` for OpenSSH user certificates and `--destination`
+to limit logins by host key, account and forwarding path.
+[Set up an SSH agent and select it per host](docs/ssh-agent.md)
 
 ## PIV keys and certificates
 
@@ -81,7 +118,7 @@ keeps any certificate already stored in its slot. Replace the certificate
 too if its public key differs from the new key.
 
 `piv keys verify-attest` verifies a device-generated key against the bundled
-CanoKey PIV Root CA No. 1. Use `--ca root.pem` to select a trusted P-256 root
+CanoKey PIV Root CA No. 1. Use `--ca root.pem` to select a trusted P-256 or P-384 root
 of your own. The command checks the certificate chain and matches the
 attestation to the slot and connected device. Verification requires a
 device-generated key and performs no revocation check.
@@ -89,9 +126,12 @@ device-generated key and performs no revocation check.
 
 On firmware 3.1.x and 4.0.x, `piv keys info f9` shows whether the attestation
 signer has a key and certificate. Use `piv keys generate`, `import`, or
-`export` with slot `f9` to manage its P-256 key. Use `piv certificates
+`export` with slot `f9` to manage its key. F9 requires `ecc-p256` on 3.1.x and
+`ecc-p384` on 4.0.x. Use `piv certificates
 import`, `export`, or `delete` with the same slot for its certificate.
-Replace the certificate after replacing the signer key.
+Replace the certificate after replacing the signer key. A 4.0.x PIV reset
+retains the F9 key and certificate and restores the default algorithm map,
+F9 policies and label.
 
 `piv access change-management-key --protect` stores the management key
 on the device behind the PIV PIN and blocks PUK recovery. If the command

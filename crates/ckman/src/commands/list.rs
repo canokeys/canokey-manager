@@ -1,13 +1,17 @@
-use super::{targets_matching_reader, CliResult};
+use super::{list_targets, CliResult};
 use ckman_transport::pcsc::Pcsc;
 
-pub fn run(serials_only: bool, device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
+pub fn run(serials_only: bool, selection: super::Selection<'_>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let targets = targets_matching_reader(&pcsc, reader)?;
-    for target in &targets {
-        if device.is_some_and(|serial| target.serial() != Some(serial)) {
+    let targets = list_targets(&pcsc, selection)?;
+    for target in targets {
+        if selection
+            .device
+            .is_some_and(|serial| target.serial() != Some(serial))
+        {
             continue;
         }
+        let target = selection.bind(target)?;
         let info = target.profile.info();
         let serial = target.serial();
         if serials_only {

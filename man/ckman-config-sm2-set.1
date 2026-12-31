@@ -10,10 +10,10 @@ Set the SM2 COSE curve/algorithm identifiers (3.0+; unspecified identifiers keep
 .SH OPTIONS
 .TP
 \fB\-\-curve\-id\fR \fI<CURVE_ID>\fR
-Replacement COSE curve identifier (e.g. 9 for SM2)
+Replacement COSE curve identifier (defaults to 9 on 3.1.x or \-65537 on 4.0.x)
 .TP
 \fB\-\-algorithm\-id\fR \fI<ALGORITHM_ID>\fR
-Replacement COSE algorithm identifier (e.g. \-54 for SM2)
+Replacement COSE algorithm identifier (defaults to \-54 on 3.1.x or \-65537 on 4.0.x)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

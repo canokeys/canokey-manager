@@ -1,7 +1,8 @@
 //! FIDO2/CTAP operations over PC/SC (the ISO 7816 envelope, driven with a
 //! plain [`crate::execute`]) or over USB HID (CTAPHID CBOR, through
-//! [`CtapHidAdapter`]). The canokey-ctap factories are profile-free; every
-//! operation re-SELECTs and re-authenticates from caller-owned inputs.
+//! [`CtapHidAdapter`]). Use [`Session::for_profile`] on PC/SC to select the
+//! correct applet for the device and link. The free functions use the
+//! profile-free HID and legacy selection behavior.
 //!
 //! ClientPIN protocol selection: prefer V2 when the authenticator offers it
 //! (`AuthenticatorInfo::pin_uv_auth_protocols`), else V1. All randomness
@@ -44,11 +45,40 @@ pub enum LargeBlobArrayError {
     Integrity,
 }
 
-fn run<T, E>(
-    operation: Result<Operation<T>, Error>,
-    exchange: &mut Exchange<'_, E>,
-) -> Result<T, FidoError<E>> {
-    Ok(execute(operation.map_err(DriveError::from)?, exchange)?)
+/// CTAP operations over one connection. PC/SC sessions retain the observed
+/// hardware and card link for every SELECT, including ClientPIN exchanges.
+pub struct Session<'a, E> {
+    profile: Option<&'a canokey::DeviceProfile>,
+    exchange: &'a mut Exchange<'a, E>,
+}
+
+impl<'a, E> Session<'a, E> {
+    /// HID or a caller without a profile.
+    pub fn new(exchange: &'a mut Exchange<'a, E>) -> Self {
+        Self {
+            profile: None,
+            exchange,
+        }
+    }
+
+    /// Bind the transport and its current probe for the same connection.
+    pub fn for_profile(
+        profile: &'a canokey::DeviceProfile,
+        exchange: &'a mut Exchange<'a, E>,
+    ) -> Self {
+        Self {
+            profile: Some(profile),
+            exchange,
+        }
+    }
+
+    fn run<T>(&mut self, operation: Result<Operation<T>, Error>) -> Result<T, FidoError<E>> {
+        let op = match self.profile {
+            Some(profile) => ctap::for_profile(profile, || operation),
+            None => operation,
+        };
+        Ok(execute(op.map_err(DriveError::from)?, self.exchange)?)
+    }
 }
 
 /// CTAPHID frames carry up to 7609 bytes, and over PC/SC the envelope's own
@@ -74,7 +104,7 @@ const FIDO2_STANDARD_SELECT: &[u8] = &[
     0x00, 0xa4, 0x04, 0x00, 0x08, 0xa0, 0x00, 0x00, 0x06, 0x47, 0x2f, 0x00, 0x01,
 ];
 
-/// Adapts the ISO 7816 envelope that canokey-ctap speaks onto a CTAPHID
+/// Adapts the ISO 7816 envelope used by `canokey::ctap` to a CTAPHID
 /// channel: SELECT is answered locally (HID has no applet selection), and
 /// `80 10` CTAP messages (chained or extended-Lc) are unwrapped and sent as
 /// one CTAPHID CBOR request. Keepalive statuses are forwarded to the
@@ -184,21 +214,19 @@ impl<T: ReportIo> CtapHidAdapter<T> {
     }
 }
 
-/// The authenticatorGetInfo typed result.
+/// Profile-free version of [`Session::get_info`].
 pub fn get_info<E>(exchange: &mut Exchange<'_, E>) -> Result<AuthenticatorInfo, FidoError<E>> {
-    run(ctap::get_info(options()), exchange)
+    Session::new(exchange).get_info()
 }
 
-/// Ask the authenticator to identify itself (blink); no state change.
+/// Profile-free version of [`Session::selection`].
 pub fn selection<E>(exchange: &mut Exchange<'_, E>) -> Result<(), FidoError<E>> {
-    run(ctap::selection(options()), exchange)
+    Session::new(exchange).selection()
 }
 
-/// authenticatorReset: wipes all FIDO state and the PIN. Firmware requires
-/// the command within seconds of power-up plus a touch; on CanoKey 2.0+ a
-/// re-plug is mandatory. The CLI re-establishes the connection first.
+/// Profile-free version of [`Session::reset`].
 pub fn reset<E>(exchange: &mut Exchange<'_, E>) -> Result<(), FidoError<E>> {
-    run(ctap::reset(options()), exchange)
+    Session::new(exchange).reset()
 }
 
 /// Preferred ClientPIN protocol: V2 when offered, else V1.
@@ -209,50 +237,28 @@ pub fn preferred_protocol(info: &AuthenticatorInfo) -> PinUvAuthProtocol {
     }
 }
 
-/// The PIN retry counter (clientPIN subcommand 0x01, read-only).
+/// Profile-free version of [`Session::pin_retries`].
 pub fn pin_retries<E>(
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<PinRetries, FidoError<E>> {
-    run(pin::get_pin_retries(protocol, options()), exchange)
+    Session::new(exchange).pin_retries(protocol)
 }
 
-/// Read PIN retries when getInfo reports a configured PIN. An absent or
-/// false ClientPIN option skips the query: legacy CanoKey firmware can return
-/// an uninitialized retry value before a PIN is set. Once a PIN is configured,
-/// transport and protocol failures remain errors.
+/// Profile-free version of [`Session::pin_retries_if_supported`].
 pub fn pin_retries_if_supported<E>(
     info: &AuthenticatorInfo,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<Option<PinRetries>, FidoError<E>> {
-    if !info.options().is_some_and(|options| {
-        options
-            .iter()
-            .any(|(name, enabled)| name == "clientPin" && *enabled)
-    }) {
-        return Ok(None);
-    }
-    pin_retries(preferred_protocol(info), exchange).map(Some)
+    Session::new(exchange).pin_retries_if_supported(info)
 }
 
-/// ClientPIN key agreement with a fresh ephemeral P-256 scalar (regenerated
-/// in the astronomically unlikely case the CSPRNG yields an invalid scalar).
+/// Profile-free version of [`Session::key_agreement`].
 pub fn key_agreement<E>(
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<PinSession, FidoError<E>> {
-    for _ in 0..8 {
-        let mut scalar = zeroize::Zeroizing::new([0; 32]);
-        getrandom::fill(&mut scalar[..])?;
-        match pin::get_key_agreement(protocol, &scalar, options()) {
-            Ok(operation) => return run(Ok(operation), exchange),
-            Err(error) if error.kind == ErrorKind::InvalidArgument => continue,
-            Err(error) => return Err(FidoError::Drive(DriveError::Protocol(error))),
-        }
-    }
-    Err(FidoError::Drive(DriveError::Protocol(Error::new(
-        ErrorKind::InvalidArgument,
-    ))))
+    Session::new(exchange).key_agreement(protocol)
 }
 
 fn fresh_iv(protocol: PinUvAuthProtocol) -> Result<Option<[u8; 16]>, getrandom::Error> {
@@ -293,43 +299,26 @@ pub fn validate_pin(pin: &[u8]) -> Result<(), Error> {
     normalize_pin(pin).map(|_| ())
 }
 
-/// Set the initial FIDO2 PIN (the authenticator must have none set).
+/// Profile-free version of [`Session::set_pin`].
 pub fn set_pin<E>(
     session: &PinSession,
     new_pin: &[u8],
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    let new_pin = normalize_pin(new_pin).map_err(DriveError::from)?;
-    let iv = fresh_iv(session.protocol())?;
-    run(
-        pin::set_pin(session, new_pin.as_bytes(), iv.as_ref(), options()),
-        exchange,
-    )
+    Session::new(exchange).set_pin(session, new_pin)
 }
 
-/// Change the FIDO2 PIN.
+/// Profile-free version of [`Session::change_pin`].
 pub fn change_pin<E>(
     session: &PinSession,
     old_pin: &[u8],
     new_pin: &[u8],
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    let old_pin = normalize_pin(old_pin).map_err(DriveError::from)?;
-    let new_pin = normalize_pin(new_pin).map_err(DriveError::from)?;
-    let iv = fresh_iv(session.protocol())?;
-    run(
-        pin::change_pin(
-            session,
-            old_pin.as_bytes(),
-            new_pin.as_bytes(),
-            iv.as_ref(),
-            options(),
-        ),
-        exchange,
-    )
+    Session::new(exchange).change_pin(session, old_pin, new_pin)
 }
 
-/// Obtain a pinUvAuthToken with explicit permissions.
+/// Profile-free version of [`Session::pin_token`].
 pub fn pin_token<E>(
     session: &PinSession,
     pin: &[u8],
@@ -337,49 +326,28 @@ pub fn pin_token<E>(
     rp_id: Option<&str>,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<PinToken, FidoError<E>> {
-    let pin = normalize_pin(pin).map_err(DriveError::from)?;
-    let iv = fresh_iv(session.protocol())?;
-    run(
-        pin::get_pin_token_with_permissions(
-            session,
-            pin.as_bytes(),
-            permissions,
-            rp_id,
-            iv.as_ref(),
-            options(),
-        ),
-        exchange,
-    )
+    Session::new(exchange).pin_token(session, pin, permissions, rp_id)
 }
 
-/// Resident-credential counters.
+/// Profile-free version of [`Session::creds_metadata`].
 pub fn creds_metadata<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<CredsMetadata, FidoError<E>> {
-    run(
-        credmgmt::get_creds_metadata(token, protocol, options()),
-        exchange,
-    )
+    Session::new(exchange).creds_metadata(token, protocol)
 }
 
-/// Enumerate relying parties with resident credentials (in-operation GetNext
-/// loop; a NO_CREDENTIALS status yields an empty vector).
+/// Profile-free version of [`Session::enumerate_rps`].
 pub fn enumerate_rps<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<Vec<RpEntry>, FidoError<E>> {
-    run(
-        credmgmt::enumerate_rps(token, protocol, options()),
-        exchange,
-    )
+    Session::new(exchange).enumerate_rps(token, protocol)
 }
 
-/// Enumerate one RP's resident credentials. `metadata_only` selects the
-/// CanoKey vendor extension that omits public keys (needed for ML-DSA-sized
-/// responses).
+/// Profile-free version of [`Session::enumerate_credentials`].
 pub fn enumerate_credentials<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
@@ -387,28 +355,20 @@ pub fn enumerate_credentials<E>(
     metadata_only: bool,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<Vec<CredentialEntry>, FidoError<E>> {
-    run(
-        credmgmt::enumerate_credentials(token, protocol, rp_id_hash, metadata_only, options()),
-        exchange,
-    )
+    Session::new(exchange).enumerate_credentials(token, protocol, rp_id_hash, metadata_only)
 }
 
-/// Delete one resident credential.
+/// Profile-free version of [`Session::delete_credential`].
 pub fn delete_credential<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
     credential_id: &PublicKeyCredentialDescriptor,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    run(
-        credmgmt::delete_credential(token, protocol, credential_id, options()),
-        exchange,
-    )
+    Session::new(exchange).delete_credential(token, protocol, credential_id)
 }
 
-/// Replace the user name/display name on one resident credential, keeping its
-/// user handle. Unset `UserEntity` fields are cleared by the authenticator;
-/// callers preserving a field must pass its current value.
+/// Profile-free version of [`Session::update_user_information`].
 pub fn update_user_information<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
@@ -416,42 +376,30 @@ pub fn update_user_information<E>(
     user: &UserEntity,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    run(
-        credmgmt::update_user_information(token, protocol, credential_id, user, options()),
-        exchange,
-    )
+    Session::new(exchange).update_user_information(token, protocol, credential_id, user)
 }
 
-/// Toggle the persistent always-UV authenticator setting.
+/// Profile-free version of [`Session::toggle_always_uv`].
 pub fn toggle_always_uv<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    run(
-        ctap::config::toggle_always_uv(token, protocol, options()),
-        exchange,
-    )
+    Session::new(exchange).toggle_always_uv(token, protocol)
 }
 
-/// Enable the persistent long-touch-for-reset setting. There is no way back
-/// short of a full authenticator reset: once enabled, a reset requires
-/// holding the touch for up to 30 seconds and never succeeds over NFC.
+/// Profile-free version of [`Session::enable_long_touch_for_reset`].
 pub fn enable_long_touch_for_reset<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    run(
-        ctap::config::enable_long_touch_for_reset(token, protocol, options()),
-        exchange,
-    )
+    Session::new(exchange).enable_long_touch_for_reset(token, protocol)
 }
 
-/// Read the whole CTAP largeBlobs array (CBOR array followed by a 16-byte
-/// truncated SHA-256 integrity trailer), fragmenting at the channel's capacity.
+/// Profile-free version of [`Session::large_blobs_read`].
 pub fn large_blobs_read<E>(exchange: &mut Exchange<'_, E>) -> Result<Vec<u8>, FidoError<E>> {
-    run(ctap::largeblob::read_array(large_blob_options()), exchange)
+    Session::new(exchange).large_blobs_read()
 }
 
 fn large_blob_options() -> OperationOptions {
@@ -478,23 +426,16 @@ pub fn validate_large_blob_array(data: &[u8]) -> Result<(), LargeBlobArrayError>
     Ok(())
 }
 
-/// Replace the whole CTAP largeBlobs array. `token` is required when the
-/// authenticator has a PIN set (largeBlobWrite permission); the write is
-/// length- and integrity-checked before any I/O (17..=4096 bytes on CanoKey).
+/// Profile-free version of [`Session::large_blobs_write`].
 pub fn large_blobs_write<E>(
     data: &[u8],
     token: Option<(&PinToken, PinUvAuthProtocol)>,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    validate_large_blob_array(data)?;
-    run(
-        ctap::largeblob::write_array(data, token, large_blob_options()),
-        exchange,
-    )
+    Session::new(exchange).large_blobs_write(data, token)
 }
 
-/// Set the minimum PIN length, optionally forcing a PIN change and binding
-/// the policy to relying parties.
+/// Profile-free version of [`Session::set_min_pin_length`].
 pub fn set_min_pin_length<E>(
     token: &PinToken,
     protocol: PinUvAuthProtocol,
@@ -503,17 +444,263 @@ pub fn set_min_pin_length<E>(
     rp_ids: Vec<String>,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<(), FidoError<E>> {
-    run(
-        ctap::config::set_min_pin_length(
+    Session::new(exchange).set_min_pin_length(
+        token,
+        protocol,
+        new_min_pin_length,
+        force_pin_change,
+        rp_ids,
+    )
+}
+
+impl<E> Session<'_, E> {
+    /// The authenticatorGetInfo typed result.
+    pub fn get_info(&mut self) -> Result<AuthenticatorInfo, FidoError<E>> {
+        self.run(ctap::get_info(options()))
+    }
+
+    /// Ask the authenticator to identify itself (blink); no state change.
+    pub fn selection(&mut self) -> Result<(), FidoError<E>> {
+        self.run(ctap::selection(options()))
+    }
+
+    /// Erase FIDO credentials and the PIN during the power-on window.
+    /// Use a fresh NFC presentation for Air or reconnect and touch a USB key.
+    pub fn reset(&mut self) -> Result<(), FidoError<E>> {
+        self.run(ctap::reset(options()))
+    }
+
+    /// The PIN retry counter (clientPIN subcommand 0x01, read-only).
+    pub fn pin_retries(&mut self, protocol: PinUvAuthProtocol) -> Result<PinRetries, FidoError<E>> {
+        self.run(pin::get_pin_retries(protocol, options()))
+    }
+
+    /// Read PIN retries when getInfo reports a configured PIN. An absent or
+    /// false ClientPIN option skips the query: legacy CanoKey firmware can return
+    /// an uninitialized retry value before a PIN is set. Once a PIN is configured,
+    /// transport and protocol failures remain errors.
+    pub fn pin_retries_if_supported(
+        &mut self,
+        info: &AuthenticatorInfo,
+    ) -> Result<Option<PinRetries>, FidoError<E>> {
+        if !info.options().is_some_and(|options| {
+            options
+                .iter()
+                .any(|(name, enabled)| name == "clientPin" && *enabled)
+        }) {
+            return Ok(None);
+        }
+        self.pin_retries(preferred_protocol(info)).map(Some)
+    }
+
+    /// ClientPIN key agreement with a fresh ephemeral P-256 scalar (regenerated
+    /// in the astronomically unlikely case the CSPRNG yields an invalid scalar).
+    pub fn key_agreement(
+        &mut self,
+        protocol: PinUvAuthProtocol,
+    ) -> Result<PinSession, FidoError<E>> {
+        for _ in 0..8 {
+            let mut scalar = zeroize::Zeroizing::new([0; 32]);
+            getrandom::fill(&mut scalar[..])?;
+            match pin::get_key_agreement(protocol, &scalar, options()) {
+                Ok(operation) => return self.run(Ok(operation)),
+                Err(error) if error.kind == ErrorKind::InvalidArgument => continue,
+                Err(error) => return Err(FidoError::Drive(DriveError::Protocol(error))),
+            }
+        }
+        Err(FidoError::Drive(DriveError::Protocol(Error::new(
+            ErrorKind::InvalidArgument,
+        ))))
+    }
+
+    /// Set the initial FIDO2 PIN (the authenticator must have none set).
+    pub fn set_pin(&mut self, session: &PinSession, new_pin: &[u8]) -> Result<(), FidoError<E>> {
+        let new_pin = normalize_pin(new_pin).map_err(DriveError::from)?;
+        let iv = fresh_iv(session.protocol())?;
+        self.run(pin::set_pin(
+            session,
+            new_pin.as_bytes(),
+            iv.as_ref(),
+            options(),
+        ))
+    }
+
+    /// Change the FIDO2 PIN.
+    pub fn change_pin(
+        &mut self,
+        session: &PinSession,
+        old_pin: &[u8],
+        new_pin: &[u8],
+    ) -> Result<(), FidoError<E>> {
+        let old_pin = normalize_pin(old_pin).map_err(DriveError::from)?;
+        let new_pin = normalize_pin(new_pin).map_err(DriveError::from)?;
+        let iv = fresh_iv(session.protocol())?;
+        self.run(pin::change_pin(
+            session,
+            old_pin.as_bytes(),
+            new_pin.as_bytes(),
+            iv.as_ref(),
+            options(),
+        ))
+    }
+
+    /// Obtain a pinUvAuthToken with explicit permissions.
+    pub fn pin_token(
+        &mut self,
+        session: &PinSession,
+        pin: &[u8],
+        permissions: Permissions,
+        rp_id: Option<&str>,
+    ) -> Result<PinToken, FidoError<E>> {
+        let pin = normalize_pin(pin).map_err(DriveError::from)?;
+        let iv = fresh_iv(session.protocol())?;
+        self.run(pin::get_pin_token_with_permissions(
+            session,
+            pin.as_bytes(),
+            permissions,
+            rp_id,
+            iv.as_ref(),
+            options(),
+        ))
+    }
+
+    /// Resident-credential counters.
+    pub fn creds_metadata(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+    ) -> Result<CredsMetadata, FidoError<E>> {
+        self.run(credmgmt::get_creds_metadata(token, protocol, options()))
+    }
+
+    /// Enumerate relying parties with resident credentials (in-operation GetNext
+    /// loop; a NO_CREDENTIALS status yields an empty vector).
+    pub fn enumerate_rps(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+    ) -> Result<Vec<RpEntry>, FidoError<E>> {
+        self.run(credmgmt::enumerate_rps(token, protocol, options()))
+    }
+
+    /// Enumerate one RP's resident credentials. `metadata_only` selects the
+    /// CanoKey vendor extension that omits public keys (needed for ML-DSA-sized
+    /// responses).
+    pub fn enumerate_credentials(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+        rp_id_hash: [u8; 32],
+        metadata_only: bool,
+    ) -> Result<Vec<CredentialEntry>, FidoError<E>> {
+        self.run(credmgmt::enumerate_credentials(
+            token,
+            protocol,
+            rp_id_hash,
+            metadata_only,
+            options(),
+        ))
+    }
+
+    /// Delete one resident credential.
+    pub fn delete_credential(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+        credential_id: &PublicKeyCredentialDescriptor,
+    ) -> Result<(), FidoError<E>> {
+        self.run(credmgmt::delete_credential(
+            token,
+            protocol,
+            credential_id,
+            options(),
+        ))
+    }
+
+    /// Replace the user name/display name on one resident credential, keeping its
+    /// user handle. Unset `UserEntity` fields are cleared by the authenticator;
+    /// callers preserving a field must pass its current value.
+    pub fn update_user_information(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+        credential_id: &PublicKeyCredentialDescriptor,
+        user: &UserEntity,
+    ) -> Result<(), FidoError<E>> {
+        self.run(credmgmt::update_user_information(
+            token,
+            protocol,
+            credential_id,
+            user,
+            options(),
+        ))
+    }
+
+    /// Toggle the persistent always-UV authenticator setting.
+    pub fn toggle_always_uv(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+    ) -> Result<(), FidoError<E>> {
+        self.run(ctap::config::toggle_always_uv(token, protocol, options()))
+    }
+
+    /// Enable the persistent long-touch-for-reset setting. There is no way back
+    /// short of a full authenticator reset: once enabled, a reset requires
+    /// a physical touch (at least five seconds on 4.0.x USB devices).
+    pub fn enable_long_touch_for_reset(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+    ) -> Result<(), FidoError<E>> {
+        self.run(ctap::config::enable_long_touch_for_reset(
+            token,
+            protocol,
+            options(),
+        ))
+    }
+
+    /// Read the whole CTAP largeBlobs array (CBOR array followed by a 16-byte
+    /// truncated SHA-256 integrity trailer), fragmenting at the channel's capacity.
+    pub fn large_blobs_read(&mut self) -> Result<Vec<u8>, FidoError<E>> {
+        self.run(ctap::largeblob::read_array(large_blob_options()))
+    }
+
+    /// Replace the whole CTAP largeBlobs array. `token` is required when the
+    /// authenticator has a PIN set (largeBlobWrite permission); the write is
+    /// length- and integrity-checked before any I/O (17..=4096 bytes on CanoKey).
+    pub fn large_blobs_write(
+        &mut self,
+        data: &[u8],
+        token: Option<(&PinToken, PinUvAuthProtocol)>,
+    ) -> Result<(), FidoError<E>> {
+        validate_large_blob_array(data)?;
+        self.run(ctap::largeblob::write_array(
+            data,
+            token,
+            large_blob_options(),
+        ))
+    }
+
+    /// Set the minimum PIN length, optionally forcing a PIN change and binding
+    /// the policy to relying parties.
+    pub fn set_min_pin_length(
+        &mut self,
+        token: &PinToken,
+        protocol: PinUvAuthProtocol,
+        new_min_pin_length: u8,
+        force_pin_change: Option<bool>,
+        rp_ids: Vec<String>,
+    ) -> Result<(), FidoError<E>> {
+        self.run(ctap::config::set_min_pin_length(
             token,
             protocol,
             new_min_pin_length,
             force_pin_change,
             rp_ids,
             options(),
-        ),
-        exchange,
-    )
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +739,31 @@ mod tests {
     }
 
     const SELECT_OK: (&[u8], &[u8]) = (FIDO2_USB_SELECT, &[0x90, 0x00]);
+
+    #[test]
+    fn nfc_session_uses_standard_aid_and_rejects_canary_reset_before_select() {
+        use canokey::{compatibility::DeviceObservations, ConnectionMedium, DeviceProfile};
+        let mut obs = DeviceObservations::new(b"4.0.0".to_vec());
+        obs.model = Some("CanoKey Canary".into());
+        let profile = DeviceProfile::from_observations(obs)
+            .unwrap()
+            .with_medium(ConnectionMedium::Nfc)
+            .unwrap();
+        let mut script = Script::new(&[
+            (FIDO2_STANDARD_SELECT, &[0x90, 0]),
+            (
+                &[0x80, 0x10, 0, 0, 1, 4],
+                &[get_info_payload(), vec![0x90, 0]].concat(),
+            ),
+        ]);
+        let mut exchange = |cmd: &[u8]| script.exchange(cmd);
+        let mut session = Session::for_profile(&profile, &mut exchange);
+        assert!(
+            matches!(session.reset(), Err(FidoError::Drive(DriveError::Protocol(e))) if e.kind == ErrorKind::UnsupportedFeature)
+        );
+        session.get_info().unwrap();
+        assert!(script.transcript.is_empty());
+    }
 
     #[test]
     fn selection_falls_back_to_standard_aid_on_legacy_firmware() {
@@ -797,38 +1009,32 @@ mod tests {
                 } else {
                     match mode {
                         0 => {
-                            run(
-                                pin::set_pin(&session, "Åxyz".as_bytes(), None, options()),
-                                &mut exchange,
-                            )
-                            .unwrap();
+                            Session::new(&mut exchange)
+                                .run(pin::set_pin(&session, "Åxyz".as_bytes(), None, options()))
+                                .unwrap();
                         }
                         1 => {
-                            run(
-                                pin::change_pin(
+                            Session::new(&mut exchange)
+                                .run(pin::change_pin(
                                     &session,
                                     "éabc".as_bytes(),
                                     "Åxyz".as_bytes(),
                                     None,
                                     options(),
-                                ),
-                                &mut exchange,
-                            )
-                            .unwrap();
+                                ))
+                                .unwrap();
                         }
                         _ => {
-                            run(
-                                pin::get_pin_token_with_permissions(
+                            Session::new(&mut exchange)
+                                .run(pin::get_pin_token_with_permissions(
                                     &session,
                                     "éabc".as_bytes(),
                                     Permissions::GET_ASSERTION,
                                     Some("example.com"),
                                     None,
                                     options(),
-                                ),
-                                &mut exchange,
-                            )
-                            .unwrap();
+                                ))
+                                .unwrap();
                         }
                     }
                 }
@@ -964,15 +1170,6 @@ mod tests {
     /// CanoKey 3.1.0-shaped getInfo response payload, mirrored in full from
     /// the canokey-ctap ctap2_commands fixture (17 map entries).
     fn get_info_payload() -> Vec<u8> {
-        fn hex(s: &str) -> Vec<u8> {
-            s.split_ascii_whitespace()
-                .flat_map(|s| {
-                    (0..s.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-                })
-                .collect()
-        }
         let mut payload = vec![0x00]; // CTAP1_ERR_SUCCESS
         payload.extend(hex("b1"));
         payload.extend(hex(
@@ -1096,7 +1293,7 @@ mod tests {
             info.versions(),
             &["U2F_V2", "FIDO_2_0", "FIDO_2_1", "FIDO_2_3"]
         );
-        assert_eq!(info.aaguid()[..4], hex_bytes("244eb29e")[..]);
+        assert_eq!(info.aaguid()[..4], hex("244eb29e")[..]);
         assert_eq!(info.min_pin_length(), Some(4));
         assert_eq!(preferred_protocol(&info), PinUvAuthProtocol::V2);
         // The adapter answered SELECT locally and sent exactly one CBOR
@@ -1106,29 +1303,12 @@ mod tests {
         assert_eq!(device.cbor_payloads()[0], &[0x04]);
     }
 
-    fn hex_bytes(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     #[test]
     fn clientpin_set_pin_v2_golden_message_over_loopback() {
         // Fixed scalar and IV from canokey-ctap's client_pin fixtures: the
         // scripted CBOR reply checks the deterministic golden message.
-        fn hex(s: &str) -> Vec<u8> {
-            s.split_ascii_whitespace()
-                .flat_map(|s| {
-                    (0..s.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-                })
-                .collect()
-        }
-        let scalar: [u8; 32] = (1..=32).collect::<Vec<u8>>().try_into().unwrap();
         let iv: [u8; 16] = hex("0f0e0d0c0b0a09080706050403020100").try_into().unwrap();
-        let peer = hex("a101a5010203381820012158200d0918a04198474605615b6df90fdcb34791fb3ecb822f4b26eb6e4fc4511b9d22582019b90c1b83c0c35cfbbb31ead32bb52ae33622f57e3cc1638097ce97f430baba");
+        let peer = hex(PEER_KEY_AGREEMENT_PAYLOAD);
         let device = loopback::Loopback::new(loopback::CborBehavior::Scripted(vec![
             {
                 let mut payload = vec![0x00];
@@ -1146,7 +1326,8 @@ mod tests {
             Duration::from_secs(1),
             |_| {},
         );
-        let operation = pin::get_key_agreement(PinUvAuthProtocol::V2, &scalar, options()).unwrap();
+        let operation =
+            pin::get_key_agreement(PinUvAuthProtocol::V2, &EPHEMERAL_SCALAR, options()).unwrap();
         let session = execute::<_, io::Error>(operation, &mut |c| adapter.exchange(c)).unwrap();
         let operation = pin::set_pin(&session, b"1234", Some(&iv), options()).unwrap();
         execute::<_, io::Error>(operation, &mut |c| adapter.exchange(c)).unwrap();

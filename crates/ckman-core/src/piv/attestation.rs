@@ -1,7 +1,7 @@
-//! CanoKey 3.1.x attestation policy for a fixed leaf -> F9 issuer -> root chain.
+//! CanoKey 3.1.x and 4.0.x attestation policy for a fixed leaf -> F9 issuer -> root chain.
 //!
 //! This is deliberately not a general-purpose X.509 path builder. Signers must
-//! use P-256/SHA-256. Target SPKI bytes are compared without using the target
+//! use P-256/SHA-256 or P-384/SHA-384. Target SPKI bytes are compared without using the target
 //! private key, including for key-agreement and post-quantum target algorithms.
 //! No revocation, network lookup, challenge binding or anti-replay is provided.
 use super::{KeyOrigin, KnownOrUnknown, PinPolicy, Slot, TouchPolicy};
@@ -24,6 +24,8 @@ const POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.666
 const BC: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const KU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+
+const ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 
 /// Attestation verification failure. No partial verification is success.
 #[derive(Debug, thiserror::Error)]
@@ -98,7 +100,7 @@ pub struct VerifiedAttestation {
 /// Verify a fixed three-certificate CanoKey PIV chain and its live bindings.
 /// `root` must be independently trusted DER, never taken from the device;
 /// `now_unix` is the caller's current nonnegative UTC Unix time in seconds.
-/// Signer and root certificates must be P-256 CAs with certificate-signing
+/// Signer and root certificates must be P-256 or P-384 CAs with certificate-signing
 /// usage when KeyUsage is present. All validity intervals, path lengths,
 /// duplicate extensions, inner/outer signature identifiers and unsupported
 /// critical extensions are checked. Signed slot, SPKI, serial and policy bytes
@@ -211,12 +213,12 @@ fn check_profile(
         ));
     }
     if cert.signature_algorithm != tbs.signature
-        || cert.signature_algorithm.oid != ECDSA_SHA256
+        || !matches!(cert.signature_algorithm.oid, ECDSA_SHA256 | ECDSA_SHA384)
         || cert.signature_algorithm.parameters.is_some()
     {
         return Err(invalid(
             role,
-            "expected matching ECDSA/SHA-256 signature identifiers without parameters",
+            "expected matching ECDSA/SHA-256 or SHA-384 signature identifiers without parameters",
         ));
     }
     let validity = &tbs.validity;
@@ -284,19 +286,34 @@ fn verify_signature(
         .subject_public_key_info
         .to_der()
         .map_err(|_| invalid(role, "invalid signer SPKI"))?;
-    let key = VerifyingKey::from_public_key_der(&spki)
-        .map_err(|_| invalid(role, "signer must use P-256"))?;
     let signature = cert
         .signature
         .as_bytes()
-        .and_then(|bytes| Signature::from_der(bytes).ok())
         .ok_or_else(|| invalid(role, "invalid ECDSA signature encoding"))?;
     let tbs = cert
         .tbs_certificate
         .to_der()
         .map_err(|_| invalid(role, "invalid TBS certificate"))?;
-    key.verify(&tbs, &signature)
-        .map_err(|_| invalid(role, "signature verification failed"))
+    // Each certificate is signed by its issuer. A P-256 root can certify
+    // a P-384 F9 key, independent of the attested slot's own algorithm.
+    match cert.signature_algorithm.oid {
+        ECDSA_SHA256 => {
+            let key = VerifyingKey::from_public_key_der(&spki)
+                .map_err(|_| invalid(role, "signer must use P-256"))?;
+            let signature = Signature::from_der(signature)
+                .map_err(|_| invalid(role, "invalid ECDSA signature encoding"))?;
+            key.verify(&tbs, &signature)
+        }
+        ECDSA_SHA384 => {
+            let key = p384::ecdsa::VerifyingKey::from_public_key_der(&spki)
+                .map_err(|_| invalid(role, "signer must use P-384"))?;
+            let signature = p384::ecdsa::Signature::from_der(signature)
+                .map_err(|_| invalid(role, "invalid ECDSA signature encoding"))?;
+            key.verify(&tbs, &signature)
+        }
+        _ => return Err(invalid(role, "unsupported signature algorithm")),
+    }
+    .map_err(|_| invalid(role, "signature verification failed"))
 }
 
 fn metadata_spki(fields: &MetadataFields) -> Result<Vec<u8>, AttestationError> {
@@ -433,6 +450,49 @@ mod tests {
             critical,
             extn_value: OctetString::new(bytes).unwrap(),
         }
+    }
+
+    #[test]
+    fn firmware_400_p384_signer_under_p256_root() {
+        let key = p384::ecdsa::SigningKey::from_slice(&[1; 48]).unwrap();
+        let signer = PublicKey::Ec {
+            algorithm: Algorithm::EccP384,
+            point: key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec(),
+        };
+        let mut issuer = parse(ISSUER, "F9 issuer").unwrap();
+        issuer.tbs_certificate.subject_public_key_info =
+            spki::SubjectPublicKeyInfoOwned::from_der(&signer.to_spki_der().unwrap()).unwrap();
+        let issuer = resign(issuer, 1);
+        let mut signer = metadata(signer);
+        signer.algorithm_id = Some(0x14);
+        let mut leaf = parse(LEAF, "attestation").unwrap();
+        leaf.signature_algorithm.oid = ECDSA_SHA384;
+        leaf.tbs_certificate.signature.oid = ECDSA_SHA384;
+        let sig: p384::ecdsa::Signature = key.sign(&leaf.tbs_certificate.to_der().unwrap());
+        leaf.signature = der::asn1::BitString::from_bytes(sig.to_der().as_bytes()).unwrap();
+        let verify_leaf = |leaf: &Certificate| {
+            check(
+                &leaf.to_der().unwrap(),
+                &issuer,
+                ROOT,
+                &metadata(public(3)),
+                &signer,
+                Slot::Authentication,
+                [0x11, 0x22, 0x33, 0x44],
+                NOW,
+            )
+        };
+        verify_leaf(&leaf).unwrap();
+        leaf.tbs_certificate.serial_number = 123u32.into();
+        assert_certificate_error(
+            verify_leaf(&leaf),
+            "attestation",
+            "signature verification failed",
+        );
     }
 
     #[test]
@@ -607,7 +667,7 @@ mod tests {
         assert_certificate_error(
             base(&cert.to_der().unwrap(), ISSUER, ROOT),
             "attestation",
-            "expected matching ECDSA/SHA-256 signature identifiers without parameters",
+            "expected matching ECDSA/SHA-256 or SHA-384 signature identifiers without parameters",
         );
     }
 

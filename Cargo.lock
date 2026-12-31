@@ -174,133 +174,30 @@ dependencies = [
 
 [[package]]
 name = "canokey"
-version = "0.1.7"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "238e863b62227f7d5e5abecfc5e1c096cf8a8559f84e4b0a20f41264521c0e11"
-dependencies = [
- "canokey-admin",
- "canokey-compat",
- "canokey-ctap",
- "canokey-ndef",
- "canokey-oath",
- "canokey-openpgp",
- "canokey-piv",
- "canokey-protocol",
- "x509-info",
-]
-
-[[package]]
-name = "canokey-admin"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8205ad7a29a7723d5c61021526dc568012c9a7ed6d599df674c2630fc43943c4"
-dependencies = [
- "canokey-compat",
- "canokey-protocol",
-]
-
-[[package]]
-name = "canokey-compat"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ff0451211b856d4fd701f9d9cf3cc4e3382b1d3ce1223b6ec6fa9e790d24d24"
-dependencies = [
- "canokey-protocol",
-]
-
-[[package]]
-name = "canokey-ctap"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40d241af48e5e24c4574b84da0cfbe7d01f90ab2be15dbe8324362734eded3e3"
+checksum = "0ab2c60616bc2f665ad2d429bc036570c5275473e149eb9d531a55b9df8ab784"
 dependencies = [
  "aes",
- "canokey-protocol",
  "cbc",
- "hkdf",
- "hmac",
- "p256",
- "sha2",
- "zeroize",
-]
-
-[[package]]
-name = "canokey-key"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12e4353f56a4819e45b9153911dcaf42f1f52af2d1f1bff1a093d09ce4164cc4"
-dependencies = [
- "canokey-compat",
- "canokey-protocol",
- "der 0.7.10",
- "pkcs1",
- "spki 0.7.3",
-]
-
-[[package]]
-name = "canokey-ndef"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "156a8d4b02168b4911c92adf34f8526fc028b199779c734c170815c8d4e47e5f"
-dependencies = [
- "canokey-protocol",
-]
-
-[[package]]
-name = "canokey-oath"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e39d0a48e7e683c6c21cff0732566650f82195b5b363b94f82a121da8851164b"
-dependencies = [
- "canokey-compat",
- "canokey-protocol",
- "hmac",
- "pbkdf2",
- "sha1",
- "zeroize",
-]
-
-[[package]]
-name = "canokey-openpgp"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c1d9b278331f07cd9f8a52f1c8b674a37334161e7ca9806ec0917ad34cee71"
-dependencies = [
- "canokey-compat",
- "canokey-key",
- "canokey-protocol",
- "subtle",
-]
-
-[[package]]
-name = "canokey-piv"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9965dc0dfab0f8bef22e390e60bdd328f95fc0be1cb066ae218ae9d6cd08c7e8"
-dependencies = [
- "aes",
- "canokey-compat",
- "canokey-key",
- "canokey-protocol",
  "der 0.7.10",
  "des",
  "flate2",
+ "hkdf",
+ "hmac",
  "k256",
  "p256",
  "p384",
  "p521",
+ "pbkdf2",
+ "pkcs1",
+ "sha1",
+ "sha2",
  "sm2",
+ "spki 0.7.3",
  "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "canokey-protocol"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "077c90c317d34580f8d309c48c5c1d090e2b75a7f17fe76f1520cd90c10fe0d4"
-dependencies = [
  "thiserror",
+ "x509-info",
  "zeroize",
 ]
 
@@ -330,6 +227,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -344,19 +247,29 @@ dependencies = [
 name = "ckman"
 version = "0.2.4"
 dependencies = [
+ "base64ct",
  "canokey",
  "ckman-core",
  "ckman-transport",
  "clap",
  "clap_complete",
+ "core-foundation",
+ "core-foundation-sys",
  "getrandom 0.3.4",
  "hidapi",
+ "hmac",
  "keyring",
+ "nix",
  "num-bigint",
  "p256",
  "p384",
  "rpassword",
  "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "signal-hook",
+ "tempfile",
  "time",
  "tracing",
  "tracing-subscriber",
@@ -372,6 +285,7 @@ dependencies = [
  "ckman-transport",
  "curve25519-dalek",
  "der 0.7.10",
+ "ed25519-dalek",
  "ed448-goldilocks-plus",
  "fips203",
  "fips204",
@@ -387,6 +301,7 @@ dependencies = [
  "pkcs8",
  "rand_core",
  "rsa",
+ "serde",
  "sha1",
  "sha2",
  "sm2",
@@ -496,6 +411,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
+name = "core-foundation"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation-sys"
+version = "0.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -544,6 +475,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "curve25519-dalek-derive",
+ "digest",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -684,6 +616,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed25519"
+version = "2.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+dependencies = [
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
 name = "ed448-goldilocks-plus"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -723,6 +676,22 @@ dependencies = [
  "tap",
  "zeroize",
 ]
+
+[[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ff"
@@ -953,6 +922,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -974,6 +949,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -987,6 +971,19 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "nix"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1121,8 +1118,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fc9e2161f1f215afdfce23677034ae137bbd45016a880c2eb3ba8eb95f085b2"
 dependencies = [
  "base16ct",
+ "ecdsa",
  "elliptic-curve",
  "primeorder",
+ "sha2",
 ]
 
 [[package]]
@@ -1399,6 +1398,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "salsa20"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,6 +1458,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
+ "serde_derive",
 ]
 
 [[package]]
@@ -1538,6 +1551,26 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
@@ -1647,6 +1680,19 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.3.4",
+ "once_cell",
+ "rustix",
+ "windows-sys",
+]
 
 [[package]]
 name = "thiserror"

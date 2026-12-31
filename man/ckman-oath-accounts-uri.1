@@ -4,7 +4,7 @@
 .SH NAME
 ckman\-oath\-accounts\-uri \- Add a new account from an otpauth:// URI (prompted when omitted)
 .SH SYNOPSIS
-\fBckman\-oath\-accounts\-uri\fR [\fB\-t\fR|\fB\-\-touch\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-remember\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIURI\fR] 
+\fBckman\-oath\-accounts\-uri\fR [\fB\-t\fR|\fB\-\-touch\fR] [\fB\-\-overwrite\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-remember\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIURI\fR] 
 .SH DESCRIPTION
 Add a new account from an otpauth:// URI (prompted when omitted).
 .PP
@@ -14,8 +14,11 @@ HOTP counter specifies the next code\*(Aqs counter. CanoKey cannot start at coun
 \fB\-t\fR, \fB\-\-touch\fR
 Require touch on the CanoKey to generate a code
 .TP
+\fB\-\-overwrite\fR
+Replace a same\-name credential on firmware 4.0.x. Resets its secret, counter and properties. PASS bindings may be lost even if writing fails
+.TP
 \fB\-f\fR, \fB\-\-force\fR
-Skip the existing\-account check
+Skip the replacement prompt. Without \-\-overwrite, duplicates are still refused
 .TP
 \fB\-p\fR, \fB\-\-password\fR \fI<PASSWORD>\fR
 The password to unlock the OATH application

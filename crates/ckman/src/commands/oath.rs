@@ -131,6 +131,17 @@ pub enum AccessCommand {
     Forget,
 }
 
+#[derive(Args, Clone, Copy, Default)]
+pub struct Replacement {
+    /// Replace a same-name credential on firmware 4.0.x. Resets its secret,
+    /// counter and properties. PASS bindings may be lost even if writing fails.
+    #[arg(long)]
+    overwrite: bool,
+    /// Skip the replacement prompt. Without --overwrite, duplicates are still refused.
+    #[arg(short, long)]
+    force: bool,
+}
+
 #[derive(Subcommand)]
 pub enum AccountsCommand {
     /// Add a new account.
@@ -165,9 +176,8 @@ pub enum AccountsCommand {
         /// Require touch on the CanoKey to generate a code.
         #[arg(short, long)]
         touch: bool,
-        /// Skip the existing-account check.
-        #[arg(short, long)]
-        force: bool,
+        #[command(flatten)]
+        replacement: Replacement,
         #[command(flatten)]
         access: AccessArgs,
     },
@@ -184,9 +194,8 @@ pub enum AccountsCommand {
         /// Require touch on the CanoKey to generate a code.
         #[arg(short, long)]
         touch: bool,
-        /// Skip the existing-account check.
-        #[arg(short, long)]
-        force: bool,
+        #[command(flatten)]
+        replacement: Replacement,
         #[command(flatten)]
         access: AccessArgs,
     },
@@ -290,17 +299,17 @@ pub struct AccessArgs {
 
 const KEYRING_SERVICE: &str = "ckman";
 
-pub fn run(device: Option<u32>, reader: Option<&str>, command: &OathCommand) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>, command: &OathCommand) -> CliResult<()> {
     match command {
-        OathCommand::Info => info(device, reader),
-        OathCommand::Serial => serial(device, reader),
+        OathCommand::Info => info(selection),
+        OathCommand::Serial => serial(selection),
         OathCommand::ChallengeResponse {
             slot,
             challenge,
             text,
-        } => challenge_response(device, reader, *slot, challenge, *text),
+        } => challenge_response(selection, *slot, challenge, *text),
         OathCommand::Reset { force, admin_pin } => {
-            reset(device, reader, *force, super::secret_str(admin_pin))
+            reset(selection, *force, super::secret_str(admin_pin))
         }
         OathCommand::Access { command } => match command {
             AccessCommand::Change {
@@ -309,17 +318,16 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &OathCommand) -> 
                 new_password,
                 remember,
             } => access_change(
-                device,
-                reader,
+                selection,
                 super::secret_str(password),
                 *clear,
                 super::secret_str(new_password),
                 *remember,
             ),
             AccessCommand::Remember { password } => {
-                access_remember(device, reader, super::secret_str(password))
+                access_remember(selection, super::secret_str(password))
             }
-            AccessCommand::Forget => access_forget(device, reader),
+            AccessCommand::Forget => access_forget(selection),
         },
         OathCommand::Accounts { command } => match command {
             AccountsCommand::Add {
@@ -333,11 +341,10 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &OathCommand) -> 
                 period,
                 generate,
                 touch,
-                force,
+                replacement,
                 access,
             } => accounts_add(
-                device,
-                reader,
+                selection,
                 AddInput {
                     name: name.clone(),
                     secret: secret.clone(),
@@ -357,29 +364,28 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &OathCommand) -> 
                     generate: *generate,
                 },
                 *touch,
-                *force,
+                *replacement,
                 access,
             ),
             AccountsCommand::Uri {
                 uri: uri_arg,
                 touch,
-                force,
+                replacement,
                 access,
-            } => accounts_uri(device, reader, uri_arg.clone(), *touch, *force, access),
+            } => accounts_uri(selection, uri_arg.clone(), *touch, *replacement, access),
             AccountsCommand::List {
                 show_hidden,
                 oath_type,
                 period,
                 access,
-            } => accounts_list(device, reader, *show_hidden, *oath_type, *period, access),
+            } => accounts_list(selection, *show_hidden, *oath_type, *period, access),
             AccountsCommand::Code {
                 query,
                 single,
                 show_hidden,
                 access,
             } => accounts_code(
-                device,
-                reader,
+                selection,
                 query.as_deref().unwrap_or(""),
                 *single,
                 *show_hidden,
@@ -390,18 +396,18 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &OathCommand) -> 
                 name,
                 force,
                 access,
-            } => accounts_rename(device, reader, query, name, *force, access),
+            } => accounts_rename(selection, query, name, *force, access),
             AccountsCommand::SetDefault {
                 query,
                 slot,
                 enter,
                 access,
-            } => accounts_set_default(device, reader, query, *slot, *enter, access),
+            } => accounts_set_default(selection, query, *slot, *enter, access),
             AccountsCommand::Delete {
                 query,
                 force,
                 access,
-            } => accounts_delete(device, reader, query, *force, access),
+            } => accounts_delete(selection, query, *force, access),
         },
     }
 }
@@ -418,13 +424,12 @@ impl OathSession {
     /// password is used first, then a remembered key, then a prompt. A stale
     /// remembered key is forgotten and falls through to the prompt.
     fn connect(
-        device: Option<u32>,
-        reader: Option<&str>,
+        selection: super::Selection<'_>,
         password: Option<&str>,
         remember: bool,
     ) -> CliResult<Self> {
         let pcsc = Pcsc::establish()?;
-        let mut target = single_target(&pcsc, device, reader)?;
+        let mut target = single_target(&pcsc, selection)?;
         let selected = oath::select(&target.profile, &mut |command| {
             target.connection.exchange(command)
         })
@@ -608,7 +613,7 @@ fn describe_calculation(error: &OathError<io::Error>, kind: Kind) -> String {
             match protocol.kind {
                 ErrorKind::SecurityStatusNotSatisfied => {
                     return if kind == Kind::Totp {
-                        "TOTP calculation rejected: touch may have timed out or been cancelled, or the time step is older than the credential's stored value; check the system clock".to_string()
+                        "TOTP calculation rejected: touch may have timed out or been cancelled, or an increasing credential rejected an older or already used time step. Check the system clock or wait for the next period".to_string()
                     } else {
                         "HOTP calculation rejected by a security condition; touch may have timed out or been cancelled".to_string()
                     };
@@ -647,9 +652,9 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The vendor serial command works without an OATH password on 3.1.x and 4.0.x.
-fn serial(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
+fn serial(selection: super::Selection<'_>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let serial = oath::get_serial(&target.profile, &mut |command| {
         target.connection.exchange(command)
     })
@@ -659,8 +664,7 @@ fn serial(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
 }
 
 fn challenge_response(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: DefaultSlotArg,
     challenge: &str,
     text: bool,
@@ -678,7 +682,7 @@ fn challenge_response(
         DefaultSlotArg::Long => oath::HmacSlot::Long,
     };
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let response =
         oath::challenge_response_hmac(&target.profile, slot, challenge, &mut |command| {
             target.connection.exchange(command)
@@ -688,9 +692,9 @@ fn challenge_response(
     Ok(())
 }
 
-fn info(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
+fn info(selection: super::Selection<'_>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let selected = oath::select(&target.profile, &mut |command| {
         target.connection.exchange(command)
     })
@@ -725,14 +729,9 @@ fn info(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
     Ok(())
 }
 
-fn reset(
-    device: Option<u32>,
-    reader: Option<&str>,
-    force: bool,
-    admin_pin: Option<&str>,
-) -> CliResult<()> {
+fn reset(selection: super::Selection<'_>, force: bool, admin_pin: Option<&str>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     if !force
         && !confirm("This will delete all stored OATH accounts and the OATH password. Proceed?")?
     {
@@ -758,8 +757,7 @@ fn reset(
 }
 
 fn access_change(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     password: Option<&str>,
     clear: bool,
     new_password: Option<&str>,
@@ -768,7 +766,7 @@ fn access_change(
     if clear && new_password.is_some() {
         return Err("--clear cannot be combined with --new-password".into());
     }
-    let mut session = OathSession::connect(device, reader, password, false)?;
+    let mut session = OathSession::connect(selection, password, false)?;
     if clear {
         session.run(|profile, access, exchange| oath::clear_password(profile, access, exchange))?;
         session.forget_key();
@@ -802,13 +800,9 @@ fn access_change(
     Ok(())
 }
 
-fn access_remember(
-    device: Option<u32>,
-    reader: Option<&str>,
-    password: Option<&str>,
-) -> CliResult<()> {
+fn access_remember(selection: super::Selection<'_>, password: Option<&str>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let selected = oath::select(&target.profile, &mut |command| {
         target.connection.exchange(command)
     })
@@ -840,9 +834,9 @@ fn access_remember(
     Ok(())
 }
 
-fn access_forget(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
+fn access_forget(selection: super::Selection<'_>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let target = single_target(&pcsc, device, reader)?;
+    let target = single_target(&pcsc, selection)?;
     let session = OathSession {
         target,
         handle: None,
@@ -870,11 +864,10 @@ struct AddInput {
 }
 
 fn accounts_add(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     input: AddInput,
     touch: bool,
-    force: bool,
+    replacement: Replacement,
     access: &AccessArgs,
 ) -> CliResult<()> {
     if input.counter != 0 && input.kind != Kind::Hotp {
@@ -907,8 +900,7 @@ fn accounts_add(
         (Some(_), true) => unreachable!("--generate with SECRET rejected above"),
     });
     add_credential(
-        device,
-        reader,
+        selection,
         input.issuer.as_deref(),
         &input.name,
         input.kind,
@@ -919,17 +911,16 @@ fn accounts_add(
         secret,
         generated,
         touch,
-        force,
+        replacement,
         access,
     )
 }
 
 fn accounts_uri(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     uri_arg: Option<super::SecretString>,
     touch: bool,
-    force: bool,
+    replacement: Replacement,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut parsed = match uri_arg {
@@ -952,8 +943,7 @@ fn accounts_uri(
         parsed.digits = 6;
     }
     add_credential(
-        device,
-        reader,
+        selection,
         parsed.issuer.as_deref(),
         &parsed.account,
         parsed.kind,
@@ -964,7 +954,7 @@ fn accounts_uri(
         parsed.secret,
         false,
         touch,
-        force,
+        replacement,
         access,
     )
 }
@@ -981,10 +971,42 @@ fn uri_initial_counter(kind: Kind, counter: u32) -> CliResult<u32> {
     }
 }
 
+impl Replacement {
+    fn check(
+        self,
+        profile: &DeviceProfile,
+        entries: &[Entry],
+        id: &str,
+        ask: impl FnOnce(&str) -> CliResult<bool>,
+    ) -> CliResult<bool> {
+        if !entries
+            .iter()
+            .any(|entry| entry.name.as_bytes() == id.as_bytes())
+        {
+            return Ok(false);
+        }
+        if !super::firmware_4_0(profile) {
+            return Err(
+                format!("an account called '{id}' already exists. Delete it first.").into(),
+            );
+        }
+        if !self.overwrite {
+            return Err(format!(
+                "an account called '{id}' already exists. Use --overwrite to replace it."
+            )
+            .into());
+        }
+        eprintln!("WARNING: Replacement resets the secret, HOTP counter and properties. PASS bindings can be lost even if the write fails.");
+        if !self.force && !ask(&format!("Replace account {id:?}?"))? {
+            return Err("replacement aborted".into());
+        }
+        Ok(true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_credential(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     issuer: Option<&str>,
     name: &str,
     kind: Kind,
@@ -995,7 +1017,7 @@ fn add_credential(
     secret: zeroize::Zeroizing<Vec<u8>>,
     generated: bool,
     touch: bool,
-    force: bool,
+    replacement: Replacement,
     access: &AccessArgs,
 ) -> CliResult<()> {
     if kind == Kind::Totp && period == 0 {
@@ -1022,25 +1044,18 @@ fn add_credential(
         initial_counter: counter,
     };
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
-    if !force {
-        let entries =
-            session.run(|profile, access, exchange| oath::list(profile, access, exchange))?;
-        // CanoKey firmware does not silently replace an existing name; fail
-        // before the write instead of surfacing the card's duplicate error.
-        if entries
-            .iter()
-            .any(|entry| entry.name.as_bytes() == id.as_bytes())
-        {
-            return Err(format!("an account called '{id}' already exists; delete it first").into());
-        }
-    }
+    let entries = session.run(|profile, access, exchange| oath::list(profile, access, exchange))?;
+    let replacing = replacement.check(&session.target.profile, &entries, &id, confirm)?;
     session.run(|profile, access, exchange| oath::add(profile, access, credential, exchange))?;
-    println!("Account added.");
+    if replacing {
+        println!("Account replaced. Rebind any PASS slots with ckman oath accounts set-default.");
+    } else {
+        println!("Account added.");
+    }
     if generated {
         println!(
             "Generated credential secret (base32): {}",
@@ -1105,16 +1120,14 @@ fn multiple_hits(hits: &[&Entry]) -> Box<dyn std::error::Error> {
 }
 
 fn accounts_list(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     show_hidden: bool,
     show_type: bool,
     show_period: bool,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
@@ -1153,16 +1166,14 @@ fn accounts_list(
 }
 
 fn accounts_code(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     query: &str,
     single: bool,
     show_hidden: bool,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
@@ -1285,16 +1296,14 @@ fn decimal(calculation: &oath::Calculation) -> CliResult<String> {
 }
 
 fn accounts_rename(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     query: &str,
     name: &str,
     force: bool,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
@@ -1335,16 +1344,14 @@ fn accounts_rename(
 
 /// Mark an HOTP credential as the keyboard-emulation default (PASS slot).
 fn accounts_set_default(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     query: &str,
     slot: DefaultSlotArg,
     enter: bool,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
@@ -1379,15 +1386,13 @@ fn accounts_set_default(
 }
 
 fn accounts_delete(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     query: &str,
     force: bool,
     access: &AccessArgs,
 ) -> CliResult<()> {
     let mut session = OathSession::connect(
-        device,
-        reader,
+        selection,
         super::secret_str(&access.password),
         access.remember,
     )?;
@@ -1441,8 +1446,7 @@ mod import_tests {
             (6, 0, 65, "secret"),
         ] {
             let error = add_credential(
-                None,
-                Some("nonexistent-audit-reader"),
+                crate::commands::Selection::test_reader(),
                 None,
                 "audit",
                 Kind::Totp,
@@ -1453,7 +1457,7 @@ mod import_tests {
                 Zeroizing::new(vec![1; length]),
                 false,
                 false,
-                false,
+                Replacement::default(),
                 &access,
             )
             .unwrap_err();
@@ -1475,6 +1479,36 @@ mod code_tests {
             digits: None,
         }
     }
+    #[test]
+    fn same_name_put_requires_explicit_replacement_even_with_force() {
+        let profile = |v: &[u8]| {
+            DeviceProfile::from_observations(DeviceObservations::new(v.to_vec())).unwrap()
+        };
+        let modern = profile(b"4.0.0");
+        let entries = [entry(b"CI:otp")];
+        let mut args = Replacement {
+            overwrite: false,
+            force: true,
+        };
+        assert!(args
+            .check(&modern, &entries, "CI:otp", |_| panic!())
+            .is_err());
+        assert!(!args
+            .check(&modern, &entries, "Other:otp", |_| panic!())
+            .unwrap());
+        args.overwrite = true;
+        assert!(args
+            .check(&profile(b"3.1.2"), &entries, "CI:otp", |_| panic!())
+            .is_err());
+        assert!(args
+            .check(&modern, &entries, "CI:otp", |_| panic!())
+            .unwrap());
+        args.force = false;
+        assert!(args
+            .check(&modern, &entries, "CI:otp", |_| Ok(false))
+            .is_err());
+    }
+
     fn truncated(value: u32) -> oath::Calculation {
         oath::Calculation {
             name: None,

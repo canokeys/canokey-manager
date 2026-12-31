@@ -146,8 +146,8 @@ pub fn list<E>(
     }
 }
 
-/// Insert a credential. Firmware does not silently replace an existing name;
-/// a duplicate fails with the card's error status.
+/// Insert a credential. Check names with [`list`] before PUT. Firmware 4.0.x
+/// replaces duplicates and can clear PASS bindings even on failed writes.
 pub fn add<E>(
     profile: &DeviceProfile,
     access: Option<Access>,

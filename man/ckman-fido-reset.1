@@ -8,7 +8,7 @@ ckman\-fido\-reset \- Reset the FIDO application, deleting all credentials and t
 .SH DESCRIPTION
 Reset the FIDO application, deleting all credentials and the PIN.
 .PP
-The reset must be triggered immediately after the CanoKey is (re\-)inserted, and requires a touch to confirm.
+The reset must be triggered immediately after the CanoKey is (re\-)inserted. Use \-\-medium usb over direct CCID or \-\-medium nfc for Air. USB requires touch. Air requires fresh NFC presence.
 .SH OPTIONS
 .TP
 \fB\-\-force\fR

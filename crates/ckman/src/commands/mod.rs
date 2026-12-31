@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod agent;
 pub mod config;
 pub mod fido;
 pub mod info;
@@ -19,6 +21,62 @@ use zeroize::Zeroizing;
 
 pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The link applies only to the selected card, never to unrelated readers.
+#[derive(Clone, Copy, Default)]
+pub struct Selection<'a> {
+    pub device: Option<u32>,
+    pub reader: Option<&'a str>,
+    pub medium: canokey::ConnectionMedium,
+}
+
+impl Selection<'_> {
+    // ACR1251 returns this generic ISO 14443-4 ATR for Air. It cannot
+    // identify the card, so require both an explicit reader and NFC.
+    fn allow_generic_atr(self, atr: &[u8]) -> bool {
+        self.medium == canokey::ConnectionMedium::Nfc
+            && self.reader.is_some_and(|name| !name.trim().is_empty())
+            && atr == [0x3b, 0x80, 0x80, 0x01, 0x01]
+    }
+
+    fn bind(self, mut target: Target) -> CliResult<Target> {
+        target.profile = target.profile.with_medium(self.medium).map_err(|e| {
+            format!(
+                "cannot use {:?} with {:?}: {e}",
+                self.medium,
+                target.profile.kind()
+            )
+        })?;
+        Ok(target)
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ensure_unset(self) -> CliResult<()> {
+        if self.device.is_some()
+            || self.reader.is_some()
+            || self.medium != canokey::ConnectionMedium::Unknown
+        {
+            return Err(
+                "enrollment already pins the device. Omit --reader, --device and --medium".into(),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn test_reader() -> Self {
+        Self {
+            reader: Some("nonexistent-test-reader"),
+            ..Self::default()
+        }
+    }
+}
+
+fn firmware_4_0(profile: &canokey::DeviceProfile) -> bool {
+    profile
+        .info()
+        .firmware()
+        .is_some_and(|v| (v.major, v.minor) == (4, 0))
+}
+
 /// Reader selection matching: case-insensitive substring.
 pub fn reader_matches(reader_name: &str, filter: &str) -> bool {
     reader_name.to_lowercase().contains(&filter.to_lowercase())
@@ -37,12 +95,33 @@ impl Target {
     }
 }
 
+/// Absence is safe to wait for before signing. Never retry a probe,
+/// credential failure, ambiguous selection or an interrupted operation.
+#[derive(Debug)]
+struct CardAbsent(String);
+
+impl std::fmt::Display for CardAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CardAbsent {}
+
 /// Probe an explicitly selected reader without hiding connection failures.
-fn probe_reader(pcsc: &Pcsc, reader: &Reader) -> CliResult<Target> {
+fn probe_reader(pcsc: &Pcsc, reader: &Reader, selection: Selection<'_>) -> CliResult<Target> {
     let mut connection = pcsc
         .connect(reader)
-        .map_err(|error| format!("cannot connect to reader {}: {error}", reader.name()))?;
-    if !connection.is_canokey() {
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            let message = format!("cannot connect to reader {}: {error}", reader.name());
+            if error.is_no_smartcard() {
+                CardAbsent(message).into()
+            } else {
+                message.into()
+            }
+        })?;
+    // For a generic ATR require confirmation from the Admin model below.
+    let marked = connection.is_canokey();
+    if !marked && !selection.allow_generic_atr(connection.atr()) {
         return Err(format!("no CanoKey found in reader {}", reader.name()).into());
     }
     let profile = probe(&mut |command| connection.exchange(command)).map_err(|error| {
@@ -52,6 +131,9 @@ fn probe_reader(pcsc: &Pcsc, reader: &Reader) -> CliResult<Target> {
             describe_drive_error(&error)
         )
     })?;
+    if !marked && profile.capabilities().nfc != canokey::Support::Supported {
+        return Err(format!("no NFC CanoKey confirmed in reader {}", reader.name()).into());
+    }
     Ok(Target {
         connection,
         profile,
@@ -63,16 +145,29 @@ pub fn all_targets(pcsc: &Pcsc) -> CliResult<Vec<Target>> {
     targets_matching_reader(pcsc, None)
 }
 
-/// Probe only readers matching the optional case-insensitive substring.
-pub fn targets_matching_reader(pcsc: &Pcsc, reader_name: Option<&str>) -> CliResult<Vec<Target>> {
+/// Enumerate reachable CanoKeys without overriding the probed card link.
+pub fn targets_matching_reader(pcsc: &Pcsc, reader: Option<&str>) -> CliResult<Vec<Target>> {
+    list_targets(
+        pcsc,
+        Selection {
+            reader,
+            ..Selection::default()
+        },
+    )
+}
+
+fn list_targets(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Vec<Target>> {
     let mut targets = Vec::new();
     for reader in pcsc.readers()? {
-        if reader_name.is_some_and(|name| !reader_matches(reader.name(), name)) {
+        if selection
+            .reader
+            .is_some_and(|name| !reader_matches(reader.name(), name))
+        {
             continue;
         }
         // Enumeration reports reachable CanoKeys; an unrelated or unavailable
         // card must not prevent listing the other readers.
-        if let Ok(target) = probe_reader(pcsc, &reader) {
+        if let Ok(target) = probe_reader(pcsc, &reader, selection) {
             targets.push(target);
         }
     }
@@ -81,20 +176,16 @@ pub fn targets_matching_reader(pcsc: &Pcsc, reader_name: Option<&str>) -> CliRes
 
 /// The single CanoKey selected by `--reader` / `--device`, or the only one
 /// attached when no filter is given.
-pub fn single_target(
-    pcsc: &Pcsc,
-    device: Option<u32>,
-    reader_name: Option<&str>,
-) -> CliResult<Target> {
-    if let Some(name) = reader_name {
+pub fn single_target(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Target> {
+    if let Some(name) = selection.reader {
         let reader = only_match(
             pcsc.readers()?
                 .into_iter()
                 .filter(|reader| reader_matches(reader.name(), name)),
-            &format!("no such reader: {name}"),
+            CardAbsent(format!("no such reader: {name}")),
             &format!("multiple readers match {name}; use a more specific --reader"),
         )?;
-        return probe_reader(pcsc, &reader);
+        return selection.bind(probe_reader(pcsc, &reader, selection)?);
     }
     let targets = selection_targets(pcsc.readers()?, |reader| {
         let mut connection = match pcsc.connect(&reader) {
@@ -120,18 +211,18 @@ pub fn single_target(
             profile,
         }))
     })?;
-    if let Some(serial) = device {
-        return only_match(
+    if let Some(serial) = selection.device {
+        return selection.bind(only_match(
             targets
                 .into_iter()
                 .filter(|target| target.serial() == Some(serial)),
-            &format!("no CanoKey with serial number {serial} found"),
+            CardAbsent(format!("no CanoKey with serial number {serial} found")),
             &format!("multiple CanoKeys have serial number {serial}; select one with --reader"),
-        );
+        )?);
     }
     match targets.len() {
-        0 => Err("no CanoKey found".into()),
-        1 => Ok(targets.into_iter().next().unwrap()),
+        0 => Err(CardAbsent("no CanoKey found".into()).into()),
+        1 => selection.bind(targets.into_iter().next().unwrap()),
         _ => Err("multiple CanoKeys found; use --device or --reader to select one".into()),
     }
 }
@@ -152,10 +243,10 @@ fn selection_targets<R, T>(
 
 fn only_match<T>(
     mut matches: impl Iterator<Item = T>,
-    missing: &str,
+    missing: impl Into<Box<dyn std::error::Error>>,
     ambiguous: &str,
 ) -> CliResult<T> {
-    let first = matches.next().ok_or_else(|| missing.to_string())?;
+    let first = matches.next().ok_or_else(|| missing.into())?;
     if matches.next().is_some() {
         return Err(ambiguous.to_string().into());
     }
@@ -369,6 +460,24 @@ pub fn confirm(prompt: &str) -> CliResult<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn air_generic_atr_requires_explicit_nfc_reader() {
+        use canokey::ConnectionMedium::{Nfc, Unknown, Usb};
+        let atr = b"\x3b\x80\x80\x01\x01";
+        let selected = Selection {
+            reader: Some("ACR1251"),
+            device: None,
+            medium: Nfc,
+        };
+        assert!(selected.allow_generic_atr(atr));
+        assert!(!selected.allow_generic_atr(b"\x3b\x00"));
+        for reader in [None, Some("")] {
+            assert!(!Selection { reader, ..selected }.allow_generic_atr(atr));
+        }
+        for medium in [Unknown, Usb] {
+            assert!(!Selection { medium, ..selected }.allow_generic_atr(atr));
+        }
+    }
 
     #[test]
     fn selection_does_not_turn_failed_candidates_into_a_unique_device() {

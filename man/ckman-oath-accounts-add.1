@@ -4,7 +4,7 @@
 .SH NAME
 ckman\-oath\-accounts\-add \- Add a new account
 .SH SYNOPSIS
-\fBckman\-oath\-accounts\-add\fR [\fB\-o\fR|\fB\-\-oath\-type\fR] [\fB\-\-digits\fR] [\fB\-a\fR|\fB\-\-algorithm\fR] [\fB\-c\fR|\fB\-\-counter\fR] [\fB\-i\fR|\fB\-\-issuer\fR] [\fB\-P\fR|\fB\-\-period\fR] [\fB\-g\fR|\fB\-\-generate\fR] [\fB\-t\fR|\fB\-\-touch\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-remember\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fINAME\fR> [\fISECRET\fR] 
+\fBckman\-oath\-accounts\-add\fR [\fB\-o\fR|\fB\-\-oath\-type\fR] [\fB\-\-digits\fR] [\fB\-a\fR|\fB\-\-algorithm\fR] [\fB\-c\fR|\fB\-\-counter\fR] [\fB\-i\fR|\fB\-\-issuer\fR] [\fB\-P\fR|\fB\-\-period\fR] [\fB\-g\fR|\fB\-\-generate\fR] [\fB\-t\fR|\fB\-\-touch\fR] [\fB\-\-overwrite\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-p\fR|\fB\-\-password\fR] [\fB\-\-remember\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fINAME\fR> [\fISECRET\fR] 
 .SH DESCRIPTION
 Add a new account
 .SH OPTIONS
@@ -55,8 +55,11 @@ Generate a random credential key (cannot be used with SECRET)
 \fB\-t\fR, \fB\-\-touch\fR
 Require touch on the CanoKey to generate a code
 .TP
+\fB\-\-overwrite\fR
+Replace a same\-name credential on firmware 4.0.x. Resets its secret, counter and properties. PASS bindings may be lost even if writing fails
+.TP
 \fB\-f\fR, \fB\-\-force\fR
-Skip the existing\-account check
+Skip the replacement prompt. Without \-\-overwrite, duplicates are still refused
 .TP
 \fB\-p\fR, \fB\-\-password\fR \fI<PASSWORD>\fR
 The password to unlock the OATH application

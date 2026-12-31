@@ -356,7 +356,7 @@ pub fn write_object<E>(
 pub enum CertificateReference {
     /// A certificate associated with an ordinary PIV key slot.
     Key(Slot),
-    /// The F9 attestation signer certificate in object 5FFF01 (3.1.x).
+    /// The F9 attestation signer certificate in object 5FFF01 (3.1.x or 4.0.x).
     Attestation,
 }
 
@@ -622,7 +622,7 @@ pub fn attest<E>(
         .to_vec())
 }
 
-/// Generate the fixed P-256 F9 signer with explicit management access.
+/// Generate the firmware-selected F9 signer (P-256 or P-384) with explicit management access.
 /// The old key is replaced, certificates remain, and failures are never retried.
 /// Callers must obtain overwrite consent before invoking this operation.
 pub fn generate_attestation_key<E>(
@@ -637,7 +637,7 @@ pub fn generate_attestation_key<E>(
     )
 }
 
-/// Import P-256 private material into F9 with explicit management access.
+/// Import firmware-matched P-256 or P-384 material into F9 with explicit management access.
 /// Owned material is wiped by the library. Certificates remain; callers must
 /// obtain overwrite consent. Unsupported firmware/material fails before I/O.
 pub fn import_attestation_key<E>(
@@ -760,6 +760,29 @@ pub fn select<E>(
     run(piv::select(profile, options()), exchange)
 }
 
+// Legacy GENERAL AUTHENTICATE cannot be chained. A 4096-bit RSA block
+// plus TLVs and extended Lc/Le needs 531 bytes. Keep modern chaining.
+fn private_options(profile: &DeviceProfile, input_len: usize) -> OperationOptions {
+    let mut opts = options();
+    // At the short Lc boundary the 7C and 81 TLVs each take three
+    // header bytes, plus two bytes for the empty 82 field. Enabling
+    // extended encoding for smaller inputs also changes their Le.
+    if input_len > 255 - 8 && profile.piv_general_authenticate_requires_unchained_apdu() {
+        opts.exchange.allow_extended = true;
+        opts.exchange.max_command_bytes = 1024;
+    }
+    opts
+}
+
+fn sign_options(profile: &DeviceProfile, input: &SignInput) -> OperationOptions {
+    match input {
+        SignInput::RsaEncodedBlock(bytes) | SignInput::Message(bytes) => {
+            private_options(profile, bytes.as_bytes().len())
+        }
+        SignInput::Digest(_) => options(),
+    }
+}
+
 /// Sign one explicitly prepared input; hashing/padding is the caller's job
 /// (see [`sign_message`] for the certificate-oriented form).
 pub fn sign<E>(
@@ -770,8 +793,9 @@ pub fn sign<E>(
     access: piv::Access,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<Signature, PivError<E>> {
+    let opts = sign_options(profile, &input);
     run(
-        piv::sign(profile, slot, algorithm, input, access, options()),
+        piv::sign(profile, slot, algorithm, input, access, opts),
         exchange,
     )
 }
@@ -787,8 +811,9 @@ pub fn decrypt<E>(
     access: piv::Access,
     exchange: &mut Exchange<'_, E>,
 ) -> Result<SecretBytes, PivError<E>> {
+    let opts = private_options(profile, ciphertext.as_bytes().len());
     run(
-        piv::decrypt(profile, slot, algorithm, ciphertext, access, options()),
+        piv::decrypt(profile, slot, algorithm, ciphertext, access, opts),
         exchange,
     )
 }
@@ -990,6 +1015,68 @@ pub fn generate_keys_with_progress<E, C>(
         return Err(PivError::protocol(ErrorKind::InvalidResponse).into());
     }
     Ok(keys)
+}
+
+/// Single-slot agent signing after verifying the key and policy snapshot.
+/// No fallback or retry after sending a command. Require successful logout
+/// after a PIN-backed signature before returning it to the agent.
+pub(crate) fn sign_legacy<E>(
+    profile: &DeviceProfile,
+    slot: Slot,
+    algorithm: Algorithm,
+    input: SignInput,
+    access: Access,
+    exchange: &mut Exchange<E>,
+) -> Result<Signature, PivError<E>> {
+    let opts = sign_options(profile, &input);
+    let verified = matches!(access, Access::Pin(_));
+    let op = piv::sign_with_legacy_defaults(profile, slot, algorithm, input, access, opts)
+        .map_err(DriveError::from)?;
+    let result = execute(op, exchange);
+    if verified {
+        match &result {
+            Ok(_) => logout(profile, exchange)?,
+            Err(DriveError::Protocol(e)) if e.status_word.is_some() => {
+                let _ = logout(profile, exchange);
+            }
+            _ => {}
+        }
+    }
+    Ok(result?)
+}
+
+/// Execute one or both signatures under a single selection. Never return batch progress.
+pub(crate) fn sign_batch<E>(
+    profile: &DeviceProfile,
+    mut requests: Vec<BatchRequest>,
+    verified: bool,
+    exchange: &mut Exchange<E>,
+) -> Result<Vec<Signature>, PivError<E>> {
+    if verified {
+        requests.push(BatchRequest::Logout);
+    }
+    let opts = requests
+        .iter()
+        .find_map(|request| match request {
+            BatchRequest::Sign { input, .. } => Some(sign_options(profile, input)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let op = piv::batch(profile, requests, opts).map_err(DriveError::from)?;
+    let result = execute(op, exchange);
+    // Batch processing stops at the first error. Clear a possible grant only
+    // after a completed card reply, never after a transport failure.
+    if verified && matches!(&result, Err(DriveError::Protocol(e)) if e.status_word.is_some()) {
+        let _ = logout(profile, exchange);
+    }
+    Ok(result?
+        .into_items()
+        .into_iter()
+        .filter_map(|item| match item {
+            BatchItem::Signature(signature) => Some(signature),
+            _ => None,
+        })
+        .collect())
 }
 
 // --- Host-side signing for certificates/CSRs ---------------------------------
@@ -2625,10 +2712,9 @@ mod tests {
         assert!(script.transcript.is_empty());
     }
 
-    #[test]
-    fn decapsulation_uses_the_firmware_ciphertext_tag() {
+    fn profile_4_0() -> DeviceProfile {
         let mut observed = DeviceObservations::new(b"4.0.0".to_vec());
-        observed.piv_version = Some(PivApplicationVersion([6, 0, 0]));
+        observed.piv_version = Some(PivApplicationVersion([6, 1, 0]));
         observed.algorithm_config = Some(
             AlgorithmConfig::parse(&[
                 1, 0xe0, 5, 0x16, 0xe1, 0x53, 0x15, 0x54, 0xe3, 0xe6, 0xe2, 0xe5, 0xe8, 0xe9, 0xe4,
@@ -2636,7 +2722,307 @@ mod tests {
             ])
             .unwrap(),
         );
-        let firmware_4 = DeviceProfile::from_observations(observed).unwrap();
+        DeviceProfile::from_observations(observed).unwrap()
+    }
+
+    // Virtual-card 4.0.0 metadata/GA framing with synthetic payloads, using
+    // the continuation convention of canokey's tests/piv/streaming.rs.
+    fn chained(script: &mut Script, mut command: Vec<u8>, value: Vec<u8>) {
+        let mut chunks = value.chunks(256).peekable();
+        while let Some(chunk) = chunks.next() {
+            let mut response = chunk.to_vec();
+            response.extend(if chunks.peek().is_some() {
+                &[0x61, 0]
+            } else {
+                OK
+            });
+            script.transcript.push_back((command, response));
+            command = vec![0, 0xc0, 0, 0, 0];
+        }
+    }
+
+    #[test]
+    fn ssh_rsa4096_legacy_default_uses_one_extended_command() {
+        use crate::ssh::{Identity, IdentitySlots};
+        let mut obs = DeviceObservations::new(b"2.0.1".to_vec());
+        obs.piv_version = Some(PivApplicationVersion([5, 0, 0]));
+        let profile = DeviceProfile::from_observations(obs).unwrap();
+        let mut metadata = hex("010151020201010301010482020981820200");
+        metadata.extend([0xa5; 512]);
+        metadata.extend(hex("8203010001"));
+        let mut script = Script::new(&[]);
+        for _ in 0..2 {
+            script
+                .transcript
+                .push_back((SELECT_LE.to_vec(), OK.to_vec()));
+            chained(&mut script, hex("00f7009a00"), metadata.clone());
+        }
+        script
+            .transcript
+            .push_back((SELECT_LE.to_vec(), OK.to_vec()));
+        // Match the single extended GA in libcanokey tests/piv/legacy.rs.
+        let mut command = hex("0087519a00020a7c820206820081820200");
+        command
+            .extend(crate::x509::rsa_pkcs1v15_encode(HashAlgorithm::Sha256, b"abc", 512).unwrap());
+        command.extend([1, 0]);
+        let mut reply = hex("7c82020482820200");
+        reply.extend([0x42; 512]);
+        chained(&mut script, command, reply);
+        let mut exchange = |cmd: &[u8]| script.exchange(cmd);
+        let id = Identity::read(
+            &profile,
+            IdentitySlots::Single(Slot::Authentication),
+            &mut exchange,
+        )
+        .unwrap();
+        let signature = id.sign(&profile, b"abc", 2, None, &mut exchange).unwrap();
+        assert!(signature.ends_with(&[0x42; 512]));
+        assert!(script.transcript.is_empty());
+    }
+
+    #[test]
+    fn ssh_legacy_ed25519_with_protected_map_requires_pin_and_logs_out() {
+        use crate::ssh::{Identity, IdentitySlots};
+        // 3.0.3 default ID and GA framing from libcanokey tests/piv/legacy.rs.
+        let mut obs = DeviceObservations::new(b"3.0.3".to_vec());
+        obs.piv_version = Some(PivApplicationVersion([5, 7, 0]));
+        let profile = DeviceProfile::from_observations(obs).unwrap();
+        let mut metadata = hex("0101e00202030103010104228620");
+        metadata.extend([0x22; 32]);
+        metadata.extend(OK);
+        let get = (&[0, 0xf7, 0, 0x9a, 0][..], metadata.as_slice());
+        let mut signature = hex("7c428240");
+        signature.extend([0x42; 64]);
+        signature.extend(OK);
+        let mut script = Script::new(&[
+            (SELECT_LE, OK),
+            get,
+            (SELECT_LE, OK),
+            get,
+            (SELECT_LE, OK),
+            (&hex("0020008008313233343536ffff00"), OK),
+            (&hex("0087e09a097c078200810361626300"), &signature),
+            (SELECT_LE, OK),
+            (&hex("0020ff8000"), OK),
+        ]);
+        let mut exchange = |cmd: &[u8]| script.exchange(cmd);
+        let identity = Identity::read(
+            &profile,
+            IdentitySlots::Single(Slot::Authentication),
+            &mut exchange,
+        )
+        .unwrap();
+        let result = identity
+            .sign(
+                &profile,
+                b"abc",
+                0,
+                Some(Pin::from_bytes(b"123456").unwrap()),
+                &mut exchange,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            [b"\0\0\0\x0bssh-ed25519\0\0\0\x40".as_slice(), &[0x42; 64]].concat()
+        );
+        assert!(script.transcript.is_empty());
+    }
+
+    #[test]
+    fn ssh_p256_on_2_0_uses_explicit_le_without_extension_config() {
+        use crate::ssh::{Identity, IdentitySlots};
+        let mut obs = DeviceObservations::new(b"2.0.0".to_vec());
+        obs.piv_version = Some(PivApplicationVersion([5, 0, 0]));
+        let profile = DeviceProfile::from_observations(obs).unwrap();
+        let mut metadata = hex("0101110202030103010104438641");
+        metadata.extend(hex(P256_POINT));
+        metadata.extend(OK);
+        let get = (&[0, 0xf7, 0, 0x9a, 0][..], metadata.as_slice());
+        // RFC 5656 signs SHA-256 for nistp256. This is SHA-256("abc").
+        let sign = hex(concat!(
+            "0087119a267c2482008120",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad00"
+        ));
+        let mut script = Script::new(&[
+            (SELECT_LE, OK),
+            get,
+            (SELECT_LE, OK),
+            get,
+            (SELECT_LE, OK),
+            (&hex("0020008008313233343536ffff00"), OK),
+            (&sign, &hex("7c0a820830060201010201029000")),
+            (&hex("0020ff8000"), OK),
+        ]);
+        let mut exchange = |cmd: &[u8]| script.exchange(cmd);
+        let identity = Identity::read(
+            &profile,
+            IdentitySlots::Single(Slot::Authentication),
+            &mut exchange,
+        )
+        .unwrap();
+        let signature = identity
+            .sign(
+                &profile,
+                b"abc",
+                0,
+                Some(Pin::from_bytes(b"123456").unwrap()),
+                &mut exchange,
+            )
+            .unwrap();
+        assert_eq!(
+            signature,
+            b"\0\0\0\x13ecdsa-sha2-nistp256\0\0\0\x0a\0\0\0\x01\x01\0\0\0\x01\x02"
+        );
+        assert!(script.transcript.is_empty());
+    }
+
+    const SHA512_ABC: &str = concat!(
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a",
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+
+    #[test]
+    fn ssh_mldsa87_p384_firmware_4_0_composite_signature() {
+        let profile = profile_4_0();
+        // The NIST P-384 generator in SEC1 format and a synthetic ML-DSA key.
+        // Fingerprint and composite digests cross-checked with Python hashlib.
+        let mut pq = hex("0101e40202030103010104820a2487820a20");
+        pq.extend([0x42; 2592]);
+        let ec = hex(concat!(
+            "010114020202010301010463866104",
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a38",
+            "5502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc2",
+            "9f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f9000"
+        ));
+        let mut script = Script::new(&[(SELECT, OK), (&hex("00f7009a00"), &ec), (SELECT, OK)]);
+        chained(&mut script, hex("00f7009c00"), pq.clone());
+        let key = crate::ssh::Identity::read(
+            &profile,
+            crate::ssh::IdentitySlots::Pair([Slot::Authentication, Slot::Signature]),
+            &mut |c| script.exchange(c),
+        )
+        .unwrap();
+        assert_eq!(
+            key.fingerprint(),
+            "SHA256:GLkArnHZLyZndwg/r1LmQftOxduhcKsJSTQwvOhzAyU"
+        );
+
+        script.transcript.push_back((SELECT.to_vec(), OK.to_vec()));
+        chained(&mut script, hex("00f7009c00"), pq);
+        script.transcript.extend(
+            Script::new(&[
+                (SELECT, OK),
+                (&hex("00f7009a00"), &ec),
+                (SELECT, OK),
+                (VERIFY_123456, OK),
+            ])
+            .transcript,
+        );
+        let mut sign = hex("0087e49cad7c81aa82008721");
+        sign.extend(b"COMPSIG-MLDSA87-ECDSA-P384-SHA512\x81\x81\x82");
+        sign.extend(b"CompositeAlgorithmSignatures2025COMPSIG-MLDSA87-ECDSA-P384-SHA512\0");
+        sign.extend(hex(SHA512_ABC));
+        let mut reply = hex("7c82121782821213");
+        reply.extend([0x77; 4627]);
+        chained(&mut script, sign, reply);
+        // The second slot is PIN-once. Its DER r needs a sign octet, s does not.
+        script.transcript.push_back((
+            hex(concat!(
+                "0087149a367c3482008130",
+                "d557bef8e655c64290de2ec4d4a464e6be670c9647b90269",
+                "c945e35accd4224a93d70098b4e4800185f5ddd73c7d262f"
+            )),
+            hex("7c0b820930070202008002017f9000"),
+        ));
+        script
+            .transcript
+            .push_back((hex("0020ff8000"), OK.to_vec()));
+        let signature = key
+            .sign(
+                &profile,
+                b"abc",
+                0,
+                Some(Pin::from_bytes(b"123456").unwrap()),
+                &mut |c| script.exchange(c),
+            )
+            .unwrap();
+        let mut expected = b"\0\0\0\x10ssh-mldsa87-p384\0\0\x12\x1e".to_vec();
+        expected.extend([0x77; 4627]);
+        expected.extend(hex("000000020080000000017f"));
+        assert_eq!(signature, expected);
+        assert!(script.transcript.is_empty());
+    }
+
+    fn ssh_keys(ed_byte: u8) -> Script {
+        let mut script = Script::new(&[(SELECT, OK)]);
+        let mut pq = hex("0101e2020203010301010482052487820520");
+        pq.extend([0x42; 1312]);
+        chained(&mut script, hex("00f7009c00"), pq);
+        script.transcript.push_back((SELECT.to_vec(), OK.to_vec()));
+        let mut ed = hex("0101e00202030103010104228620");
+        ed.extend([ed_byte; 32]);
+        chained(&mut script, hex("00f7009a00"), ed);
+        script
+    }
+
+    #[test]
+    fn ssh_pair_rechecks_keys_and_never_replays_a_partial_signature() {
+        use crate::ssh::{Identity, IdentityError};
+        let profile = profile_4_0();
+        let mut setup = ssh_keys(0x22);
+        let identity = Identity::read(
+            &profile,
+            crate::ssh::IdentitySlots::Pair([Slot::Signature, Slot::Authentication]),
+            &mut |c| setup.exchange(c),
+        )
+        .unwrap();
+        let sign = |script: &mut Script| {
+            identity.sign(
+                &profile,
+                b"abc",
+                0,
+                Some(Pin::from_bytes(b"123456").unwrap()),
+                &mut |c| script.exchange(c),
+            )
+        };
+
+        // A changed classical key on the same device must fail before VERIFY.
+        assert!(matches!(
+            sign(&mut ssh_keys(0x23)),
+            Err(IdentityError::Changed)
+        ));
+
+        let mut script = ssh_keys(0x22);
+        script
+            .transcript
+            .extend(Script::new(&[(SELECT, OK), (VERIFY_123456, OK)]).transcript);
+        let mut message =
+            b"CompositeAlgorithmSignatures2025COMPSIG-MLDSA44-Ed25519-SHA512\0".to_vec();
+        message.extend(hex(SHA512_ABC));
+        let mut pq = hex("0087e29ca67c81a38200871e");
+        pq.extend(b"COMPSIG-MLDSA44-Ed25519-SHA512\x81\x7f");
+        pq.extend(&message);
+        chained(&mut script, pq, tlv(&[0x7c], &tlv(&[0x82], &[0x77; 2420])));
+        let mut ed = hex("0087e09a867c81838200817f");
+        ed.extend(message);
+        script.transcript.extend(
+            Script::new(&[
+                (VERIFY_123456, OK),
+                (&ed, &[0x69, 0x85]),
+                (SELECT, OK),
+                (&[0, 0x20, 0xff, 0x80, 0], OK),
+            ])
+            .transcript,
+        );
+        assert!(matches!(sign(&mut script),
+            Err(IdentityError::Piv(PivError::Drive(DriveError::Protocol(e))))
+            if e.kind == ErrorKind::ConditionsNotSatisfied));
+        assert!(script.transcript.is_empty());
+    }
+
+    #[test]
+    fn decapsulation_uses_the_firmware_ciphertext_tag() {
+        let firmware_4 = profile_4_0();
         // IDs and ciphertext tags from canokey-piv's decapsulation fixtures.
         for (profile, algorithm, id, tag, len) in [
             (profile("3.1.0"), Algorithm::MlKem768, 0x57, 0x81, 1088),

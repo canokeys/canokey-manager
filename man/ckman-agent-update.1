@@ -1,0 +1,43 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ckman-agent-update 1  ckman 
+.SH NAME
+ckman\-agent\-update \- Refresh service paths, replace policies or re\-read selected slots
+.SH SYNOPSIS
+\fBckman\-agent\-update\fR [\fB\-\-cache\fR] [\fB\-\-identity\fR] [\fB\-\-certificate\fR] [\fB\-\-destination\fR] [\fB\-\-known\-hosts\fR] [\fB\-\-clear\-certificates\fR] [\fB\-\-clear\-destinations\fR] [\fB\-\-askpass\fR] [\fB\-\-wait\fR] [\fB\-\-idle\-timeout\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Refresh service paths, replace policies or re\-read selected slots
+.SH OPTIONS
+.TP
+\fB\-\-cache\fR \fI<FILE>\fR
+
+.TP
+\fB\-\-identity\fR \fI<SLOT[+SLOT]>\fR
+Refresh this existing identity from the enrolled card. Repeat as needed
+.TP
+\fB\-\-certificate\fR \fI<FILE>\fR
+OpenSSH user certificate matching an enrolled key. Repeat for other keys
+.TP
+\fB\-\-destination\fR \fI<PATH>\fR
+Allow an exact [user@]host or jump>[user@]host path. Repeat for alternatives
+.TP
+\fB\-\-known\-hosts\fR \fI<FILE>\fR
+Source of trusted host keys for \-\-destination. Defaults to ~/.ssh/known_hosts
+.TP
+\fB\-\-clear\-certificates\fR
+Remove all user certificates
+.TP
+\fB\-\-clear\-destinations\fR
+Remove all destination restrictions and permit unbound local signing
+.TP
+\fB\-\-askpass\fR \fI<PATH>\fR
+New trusted helper for the installed service
+.TP
+\fB\-\-wait\fR \fI<WAIT>\fR
+Change the installed card wait in seconds
+.TP
+\fB\-\-idle\-timeout\fR \fI<IDLE_TIMEOUT>\fR
+Change the installed idle timeout in seconds
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

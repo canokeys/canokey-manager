@@ -58,13 +58,15 @@ fn read_chip_id(
     }
 }
 
-pub fn run(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let info = target.profile.info();
 
     let model = info.model().unwrap_or("CanoKey");
     println!("Device type:        {model}");
+    println!("Hardware profile:   {:?}", target.profile.kind());
+    println!("Card link:          {:?}", target.profile.medium());
     match target.serial() {
         Some(serial) => println!("Serial number:      {serial}"),
         None => println!("Serial number:      <unavailable>"),

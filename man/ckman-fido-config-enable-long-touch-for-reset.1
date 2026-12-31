@@ -2,13 +2,13 @@
 .el .ds Aq '
 .TH ckman-fido-config-enable-long-touch-for-reset 1  ckman 
 .SH NAME
-ckman\-fido\-config\-enable\-long\-touch\-for\-reset \- Require a long touch (up to 30 seconds) to confirm a FIDO reset
+ckman\-fido\-config\-enable\-long\-touch\-for\-reset \- Require a long touch to confirm a FIDO reset
 .SH SYNOPSIS
 \fBckman\-fido\-config\-enable\-long\-touch\-for\-reset\fR [\fB\-P\fR|\fB\-\-pin\fR] [\fB\-f\fR|\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-Require a long touch (up to 30 seconds) to confirm a FIDO reset.
+Require a long touch to confirm a FIDO reset.
 .PP
-This is persistent and cannot be turned off again; only a full FIDO reset clears it (and over NFC a reset then always times out).
+Only a full FIDO reset clears this setting. On firmware 4.0.x hold for at least five seconds over USB. Air has no touch sensor.
 .SH OPTIONS
 .TP
 \fB\-P\fR, \fB\-\-pin\fR \fI<PIN>\fR

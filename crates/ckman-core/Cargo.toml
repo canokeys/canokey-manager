@@ -12,6 +12,7 @@ canokey.workspace = true
 ckman-transport = { path = "../ckman-transport", version = "0.2.4" }
 curve25519-dalek.workspace = true
 der.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false }
 ed448-goldilocks-plus.workspace = true
 fips203.workspace = true
 fips204.workspace = true
@@ -19,11 +20,12 @@ hmac.workspace = true
 k256.workspace = true
 p256.workspace = true
 p384.workspace = true
-p521.workspace = true
+p521 = { workspace = true, features = ["ecdsa"] }
 pkcs1.workspace = true
 pkcs5.workspace = true
 pkcs8.workspace = true
 rsa.workspace = true
+serde.workspace = true
 sha2.workspace = true
 spki.workspace = true
 sm2.workspace = true

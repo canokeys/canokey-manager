@@ -94,7 +94,12 @@ check_fido_info() {
   output="$("${CKMAN[@]}" fido info)"
   printf '%s\n' "$output"
   if [[ "$CANOKEY_FIRMWARE_VERSION_NORMALIZED" == 4.0.0 ]]; then
-    grep -Fq 'SM2 (COSE -54, CanoKey ID)' <<<"$output"
+    # The early USB/IP snapshot predates the new SM2 IDs.
+    local sm2_id=-65537
+    if [[ "${CANOKEY_CORE_SHA:-}" == 6ed34c231ae79f75d906dc1e859ef42a78ab06f5 ]]; then
+      sm2_id=-54
+    fi
+    grep -Fq "SM2 (COSE $sm2_id, CanoKey ID)" <<<"$output"
     for algorithm in Es384 Ed448 MlDsa44 MlDsa65 MlDsa87; do
       grep -Fq "$algorithm" <<<"$output"
     done

@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ckman-agent-cache 1  ckman 
+.SH NAME
+ckman\-agent\-cache \- Save public PIV identities and device selection for offline startup
+.SH SYNOPSIS
+\fBckman\-agent\-cache\fR <\fB\-\-identity\fR> [\fB\-\-certificate\fR] [\fB\-\-destination\fR] [\fB\-\-known\-hosts\fR] <\fB\-o\fR|\fB\-\-output\fR> [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Save public PIV identities and device selection for offline startup
+.SH OPTIONS
+.TP
+\fB\-\-identity\fR \fI<SLOT[+SLOT]>\fR
+
+.TP
+\fB\-\-certificate\fR \fI<FILE>\fR
+OpenSSH user certificate matching an enrolled key. Repeat for other keys
+.TP
+\fB\-\-destination\fR \fI<PATH>\fR
+Allow an exact [user@]host or jump>[user@]host path. Repeat for alternatives
+.TP
+\fB\-\-known\-hosts\fR \fI<FILE>\fR
+Source of trusted host keys for \-\-destination. Defaults to ~/.ssh/known_hosts
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR
+New private file. Existing files are never overwritten
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

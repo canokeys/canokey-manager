@@ -6,7 +6,8 @@ With the firmware defaults, read those IDs as follows.
 | COSE ID | What it means |
 | --- | --- |
 | `-48` | SM2 on older CanoKey firmware. ML-DSA-44 on 4.0.x. |
-| `-54` | SM2 on firmware with the newer default. |
+| `-54` | SM2 on 3.1.x (curve `9`) and some early 4.0 builds. |
+| `-65537` | SM2 on 4.0.x. Both curve and algorithm default to `-65537`. |
 | `-49` | ML-DSA-65. |
 | `-50` | ML-DSA-87. |
 

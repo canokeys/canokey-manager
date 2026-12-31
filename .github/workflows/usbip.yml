@@ -104,7 +104,8 @@ jobs:
             python3-jsonschema \
             python3-venv \
             udev \
-            usbutils
+            usbutils \
+            zlib1g-dev
 
       - name: Require kernel-matched vhci_hcd
         shell: bash
@@ -223,6 +224,18 @@ jobs:
           rustup toolchain install nightly-2026-09-04 --profile minimal --no-self-update
           python3 -m venv .venv-device
           .venv-device/bin/pip install -r tests/device/requirements.txt
+
+      - name: Build private OpenSSH 10.7 tools for composite login tests
+        if: matrix.firmware.id == '4.0.0'
+        run: |
+          mkdir "$RUNNER_TEMP/openssh"
+          cd "$RUNNER_TEMP/openssh"
+          curl -fsSL --retry 3 https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p2.tar.gz -o openssh.tar.gz
+          echo "16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460  openssh.tar.gz" | sha256sum -c -
+          tar xzf openssh.tar.gz --strip-components=1
+          ./configure --prefix="$RUNNER_TEMP/ssh-local" --without-pam --without-libfido2
+          make -j2 ssh ssh-add ssh-keygen sshd sshd-auth sshd-session
+          ./ssh -V
 
       - uses: Swatinem/rust-cache@v2
 
@@ -484,7 +497,7 @@ jobs:
           external/canokey-usbip/compat/run \
             --core-ref "$CANOKEY_CORE_REF" --timeout 600 \
             --require usb --require ccid --require pcsc \
-            --test-command ".venv-device/bin/python tests/device/rust-functional.py --output $RUNNER_TEMP/canokey-usbip-artifacts/functional.json" \
+            --test-command ".venv-device/bin/python tests/device/rust-functional.py --openssh $RUNNER_TEMP/openssh --output $RUNNER_TEMP/canokey-usbip-artifacts/functional.json" \
             --output-dir "$RUNNER_TEMP/canokey-usbip-artifacts"
 
           run_status=$?

@@ -209,9 +209,8 @@ pub fn configure<E>(
     Ok(())
 }
 
-/// Read the configured keyboard layout identifier. Marked public by the
-/// library's request table, but real 3.1 firmware answers 6982, so callers
-/// should offer the PIN retry path.
+/// Read the configured keyboard layout identifier. libcanokey requires
+/// Admin PIN authentication before issuing this request.
 pub fn keyboard_layout<E>(
     profile: &DeviceProfile,
     pin: Option<Pin>,
@@ -796,9 +795,9 @@ mod feature_tests {
 
     #[test]
     fn keyboard_layout_and_extended_reads() {
-        let mut script = Script::new(&[SELECT, (&[0, 0x46, 0, 0, 0], &[1, 0x90, 0])]);
+        let mut script = Script::new(&[SELECT, VERIFY, (&[0, 0x46, 0, 0, 0], &[1, 0x90, 0])]);
         assert_eq!(
-            keyboard_layout(&profile(b"3.1.0"), None, &mut |c| script.exchange(c)).unwrap(),
+            keyboard_layout(&profile(b"3.1.0"), Some(pin()), &mut |c| script.exchange(c)).unwrap(),
             1
         );
 

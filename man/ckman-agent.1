@@ -1,0 +1,50 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ckman-agent 1  ckman 
+.SH NAME
+ckman\-agent \- Use PIV keys as OpenSSH signing identities
+.SH SYNOPSIS
+\fBckman\-agent\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIsubcommands\fR>
+.SH DESCRIPTION
+Use PIV keys as OpenSSH signing identities
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+ckman\-agent\-cache(1)
+Save public PIV identities and device selection for offline startup
+.TP
+ckman\-agent\-serve(1)
+Serve a foreground OpenSSH agent
+.TP
+ckman\-agent\-run(1)
+Run a command with a temporary SSH_AUTH_SOCK and return its exit status
+.TP
+ckman\-agent\-install(1)
+Install a socket\-activated agent for the current user
+.TP
+ckman\-agent\-list(1)
+List slots, fingerprints, certificates and destination paths offline
+.TP
+ckman\-agent\-export(1)
+Print one enrolled public key or certificate in OpenSSH format
+.TP
+ckman\-agent\-add(1)
+Enroll additional identities on the same card and reload the service
+.TP
+ckman\-agent\-remove(1)
+Forget identities and their certificates locally. Card keys stay intact
+.TP
+ckman\-agent\-update(1)
+Refresh service paths, replace policies or re\-read selected slots
+.TP
+ckman\-agent\-status(1)
+Show the managed agent\*(Aqs socket and enrollment without starting it
+.TP
+ckman\-agent\-uninstall(1)
+Stop and remove the managed agent and its public cache
+.TP
+ckman\-agent\-help(1)
+Print this message or the help of the given subcommand(s)

@@ -14,6 +14,7 @@ pub mod ndef;
 pub mod oath;
 pub mod openpgp;
 pub mod piv;
+pub mod ssh;
 pub mod uri;
 pub mod x509;
 

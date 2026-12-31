@@ -1,7 +1,7 @@
 use super::{confirm, single_target, CliResult};
 use ckman_core::admin;
 use ckman_core::fido::{self, FidoError};
-use ckman_core::{DriveError, Exchange};
+use ckman_core::DriveError;
 use ckman_transport::ctaphid::{CtapHidChannel, Keepalive};
 use ckman_transport::hid::{self, HidReportIo};
 use ckman_transport::pcsc::Pcsc;
@@ -27,7 +27,8 @@ pub enum FidoCommand {
     /// Reset the FIDO application, deleting all credentials and the PIN.
     ///
     /// The reset must be triggered immediately after the CanoKey is
-    /// (re-)inserted, and requires a touch to confirm.
+    /// (re-)inserted. Use --medium usb over direct CCID or --medium nfc
+    /// for Air. USB requires touch. Air requires fresh NFC presence.
     Reset {
         /// Do not ask for confirmation; assume a freshly inserted key.
         #[arg(long)]
@@ -83,7 +84,7 @@ pub enum AccessCommand {
         /// Minimum PIN length (4-63).
         #[arg(value_parser = clap::value_parser!(u8).range(4..=63))]
         length: u8,
-        /// Allow these relying parties to read the minimum PIN length.
+        /// Allow these relying parties to read the minimum PIN length (1-254 UTF-8 bytes per ID).
         #[arg(short = 'R', long = "rp-id")]
         rp_ids: Vec<String>,
         /// Force the user to change the PIN on next use.
@@ -116,10 +117,10 @@ pub enum ConfigCommand {
         #[arg(short = 'P', long, value_parser = crate::commands::secret_arg)]
         pin: Option<crate::commands::SecretString>,
     },
-    /// Require a long touch (up to 30 seconds) to confirm a FIDO reset.
+    /// Require a long touch to confirm a FIDO reset.
     ///
-    /// This is persistent and cannot be turned off again; only a full FIDO
-    /// reset clears it (and over NFC a reset then always times out).
+    /// Only a full FIDO reset clears this setting. On firmware 4.0.x hold
+    /// for at least five seconds over USB. Air has no touch sensor.
     EnableLongTouchForReset {
         /// Current PIN (prompted when omitted).
         #[arg(short = 'P', long, value_parser = crate::commands::secret_arg)]
@@ -201,25 +202,25 @@ pub enum CredentialsCommand {
     },
 }
 
-pub fn run(device: Option<u32>, reader: Option<&str>, command: &FidoCommand) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>, command: &FidoCommand) -> CliResult<()> {
     match command {
-        FidoCommand::Info { admin_pin } => info(device, reader, super::secret_str(admin_pin)),
-        FidoCommand::Reset { force } => reset(device, reader, *force),
-        FidoCommand::Access { command } => access(device, reader, command),
-        FidoCommand::Config { command } => config(device, reader, command),
-        FidoCommand::Credentials { command } => credentials(device, reader, command),
-        FidoCommand::TouchTest => touch_test(device, reader),
-        FidoCommand::Blobs { command } => blobs(device, reader, command),
+        FidoCommand::Info { admin_pin } => info(selection, super::secret_str(admin_pin)),
+        FidoCommand::Reset { force } => reset(selection, *force),
+        FidoCommand::Access { command } => access(selection, command),
+        FidoCommand::Config { command } => config(selection, command),
+        FidoCommand::Credentials { command } => credentials(selection, command),
+        FidoCommand::TouchTest => touch_test(selection),
+        FidoCommand::Blobs { command } => blobs(selection, command),
     }
 }
 
-fn touch_test(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
-    let mut link = FidoLink::connect(device, reader)?;
+fn touch_test(selection: super::Selection<'_>) -> CliResult<()> {
+    let mut link = FidoLink::connect(selection)?;
     if matches!(link, FidoLink::Pcsc(_)) {
         // The HID path prints the prompt from its keepalive callback.
         eprintln!("Touch your CanoKey...");
     }
-    link.run(|exchange| fido::selection(exchange))?;
+    link.run(|ctap| ctap.selection())?;
     println!("Touch detected.");
     Ok(())
 }
@@ -236,13 +237,13 @@ fn check_large_blobs(info: &canokey::ctap::AuthenticatorInfo) -> CliResult<()> {
     Ok(())
 }
 
-fn blobs(device: Option<u32>, reader: Option<&str>, command: &BlobsCommand) -> CliResult<()> {
+fn blobs(selection: super::Selection<'_>, command: &BlobsCommand) -> CliResult<()> {
     match command {
         BlobsCommand::Read { output } => {
-            let mut link = FidoLink::connect(device, reader)?;
-            let info = link.run(|exchange| fido::get_info(exchange))?;
+            let mut link = FidoLink::connect(selection)?;
+            let info = link.run(|ctap| ctap.get_info())?;
             check_large_blobs(&info)?;
-            let array = link.run(|exchange| fido::large_blobs_read(exchange))?;
+            let array = link.run(|ctap| ctap.large_blobs_read())?;
             if output == "-" {
                 super::output::write_stdout(&array)?;
             } else {
@@ -263,8 +264,8 @@ fn blobs(device: Option<u32>, reader: Option<&str>, command: &BlobsCommand) -> C
                 std::fs::read(file)?
             };
             fido::validate_large_blob_array(&data)?;
-            let mut link = FidoLink::connect(device, reader)?;
-            let info = link.run(|exchange| fido::get_info(exchange))?;
+            let mut link = FidoLink::connect(selection)?;
+            let info = link.run(|ctap| ctap.get_info())?;
             check_large_blobs(&info)?;
             if !force
                 && !confirm(&format!(
@@ -283,11 +284,9 @@ fn blobs(device: Option<u32>, reader: Option<&str>, command: &BlobsCommand) -> C
             if client_pin_set {
                 let protocol = fido::preferred_protocol(&info);
                 let token = blob_token(&mut link, protocol, super::secret_str(pin))?;
-                link.run(|exchange| {
-                    fido::large_blobs_write(&data, Some((&token, protocol)), exchange)
-                })?;
+                link.run(|ctap| ctap.large_blobs_write(&data, Some((&token, protocol))))?;
             } else {
-                link.run(|exchange| fido::large_blobs_write(&data, None, exchange))?;
+                link.run(|ctap| ctap.large_blobs_write(&data, None))?;
             }
             println!("largeBlobs array written ({} byte(s)).", data.len());
             Ok(())
@@ -340,8 +339,11 @@ impl FidoLink {
     /// is given or no matching HID interface exists. FIDO over CCID
     /// requires firmware 1.5.2+; older known firmware is rejected with a
     /// clear message.
-    fn connect(device: Option<u32>, reader: Option<&str>) -> CliResult<Self> {
-        if let Some(serial) = device {
+    fn connect(selection: super::Selection<'_>) -> CliResult<Self> {
+        if selection.medium == canokey::ConnectionMedium::Nfc {
+            return Self::pcsc(single_target(&Pcsc::establish()?, selection)?);
+        }
+        if let Some(serial) = selection.device {
             // Current CanoKey firmware sets the USB HID serial string to the
             // uppercase hex of the 4-byte admin serial (verified on a DevKit:
             // HID "FFFFFFFF" == admin serial 4294967295). Match on that when
@@ -365,14 +367,14 @@ impl FidoLink {
                 }
             }
             let pcsc = Pcsc::establish()?;
-            let target = single_target(&pcsc, Some(serial), reader).map_err(|error| {
+            let target = single_target(&pcsc, selection).map_err(|error| {
                 format!(
                     "cannot resolve --device {serial}: {error}; no unique matching HID interface"
                 )
             })?;
             return Self::pcsc(target);
         }
-        if reader.is_none() {
+        if selection.reader.is_none() {
             if let Ok(api) = hidapi::HidApi::new() {
                 let interfaces = hid::list_fido_interfaces(&api);
                 if interfaces.len() > 1 {
@@ -408,7 +410,7 @@ impl FidoLink {
             }
         }
         let pcsc = Pcsc::establish()?;
-        let target = single_target(&pcsc, device, reader)?;
+        let target = single_target(&pcsc, selection)?;
         Self::pcsc(target)
     }
 
@@ -439,7 +441,7 @@ impl FidoLink {
 
     fn run<T>(
         &mut self,
-        operation: impl FnOnce(&mut Exchange<'_, io::Error>) -> Result<T, FidoError<io::Error>>,
+        operation: impl FnOnce(&mut fido::Session<'_, io::Error>) -> Result<T, FidoError<io::Error>>,
     ) -> CliResult<T> {
         match self {
             FidoLink::Hid {
@@ -447,9 +449,14 @@ impl FidoLink {
                 touch_prompted,
             } => {
                 touch_prompted.store(false, Ordering::Relaxed);
-                operation(&mut |command| adapter.exchange(command))
+                operation(&mut fido::Session::new(&mut |command| {
+                    adapter.exchange(command)
+                }))
             }
-            FidoLink::Pcsc(target) => operation(&mut |command| target.connection.exchange(command)),
+            FidoLink::Pcsc(target) => operation(&mut fido::Session::for_profile(
+                &target.profile,
+                &mut |command| target.connection.exchange(command),
+            )),
         }
         .map_err(|error| describe(&error).into())
     }
@@ -503,14 +510,14 @@ fn prompt_new_pin(minimum: u64) -> CliResult<super::SecretString> {
     Ok(pin)
 }
 
-fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> CliResult<()> {
+fn info(selection: super::Selection<'_>, admin_pin: Option<&str>) -> CliResult<()> {
     let (mut link, sm2) = if let Some(pin) = admin_pin {
         let pin = admin::Pin::from_bytes(pin.as_bytes())?;
         // Admin configuration is available over PC/SC. Select once and use
         // the same connection for both reads; never pair an arbitrary card
         // with a separately selected HID authenticator.
         let pcsc = Pcsc::establish()?;
-        let target = single_target(&pcsc, device, reader)?;
+        let target = single_target(&pcsc, selection)?;
         let mut link = FidoLink::pcsc(target)?;
         let FidoLink::Pcsc(target) = &mut link else {
             unreachable!()
@@ -521,9 +528,9 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
         .map_err(|error| super::describe_drive_error(&error))?;
         (link, Some(config.algorithm_id().map(i64::from)))
     } else {
-        (FidoLink::connect(device, reader)?, None)
+        (FidoLink::connect(selection)?, None)
     };
-    let info = link.run(|exchange| fido::get_info(exchange))?;
+    let info = link.run(|ctap| ctap.get_info())?;
     println!("FIDO2 version:          {}", info.versions().join(", "));
     println!("AAGUID:                 {}", hex_encode(info.aaguid()));
     if let Some(extensions) = info.extensions() {
@@ -542,7 +549,11 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
             .collect();
         println!("Options:                {}", rendered.join(", "));
     }
-    if let Some(algorithms) = format_algorithms(&info, sm2) {
+    let admin_major = match &link {
+        FidoLink::Pcsc(target) => target.profile.info().firmware().map(|v| v.major),
+        FidoLink::Hid { .. } => None,
+    };
+    if let Some(algorithms) = format_algorithms(&info, sm2, admin_major) {
         println!("Algorithms:             {algorithms}");
         if sm2.is_none() {
             println!("Note: SM2 names are inferred from historical CanoKey IDs; custom IDs may be misidentified. Use fido info --admin-pin PIN to read the actual SM2 configuration (requires PC/SC).");
@@ -551,21 +562,40 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
     if let Some(transports) = info.transports() {
         println!("Transports:             {}", transports.join(", "));
     }
+    if let Some(transports) = info.transports_for_reset() {
+        println!("Reset transports:       {}", transports.join(", "));
+    }
+    if let Some(enabled) = info.long_touch_for_reset() {
+        println!(
+            "Long touch for reset:   {}",
+            if enabled { "on" } else { "off" }
+        );
+    }
     if let Some(min) = info.min_pin_length() {
         println!("Min PIN length:         {min}");
+    }
+    if let Some(max) = info.max_pin_length() {
+        println!("Max PIN length:         {max}");
     }
     if let Some(remaining) = info.remaining_discoverable_credentials() {
         println!("Remaining discoverable credentials: {remaining}");
     }
-    if let Some(retries) = link.run(|exchange| fido::pin_retries_if_supported(&info, exchange))? {
+    if let Some(retries) = link.run(|ctap| ctap.pin_retries_if_supported(&info))? {
         println!("PIN retries:            {}", retries.pin_retries);
     }
     Ok(())
 }
 
-fn format_algorithms(info: &AuthenticatorInfo, sm2: Option<Option<i64>>) -> Option<String> {
-    // This CTAP firmware field is available over both HID and PC/SC.
-    let firmware_4 = matches!(info.firmware_version(), Some(400..=499));
+fn format_algorithms(
+    info: &AuthenticatorInfo,
+    sm2: Option<Option<i64>>,
+    admin_major: Option<u16>,
+) -> Option<String> {
+    // Prefer Admin on the same card. Development CTAP builds can report zero.
+    let firmware_4 = admin_major.map_or_else(
+        || matches!(info.firmware_version(), Some(400..=499)),
+        |v| v == 4,
+    );
     let names: Vec<_> = info
         .algorithms()?
         .iter()
@@ -580,31 +610,35 @@ fn algorithm_name(id: i64, sm2: Option<Option<i64>>, firmware_4: bool) -> String
     match (id, sm2) {
         (_, Some(Some(configured))) if id == configured => format!("SM2 (COSE {id}, configured)"),
         (-48, None) if !firmware_4 => "SM2 (COSE -48, legacy CanoKey ID)".into(),
+        (-65537, None) if firmware_4 => "SM2 (COSE -65537, CanoKey ID)".into(),
         (-54, None) => "SM2 (COSE -54, CanoKey ID)".into(),
         _ => format!("{:?}", canokey::ctap::cose::CoseAlgorithm::from_id(id)),
     }
 }
 
-fn reset(device: Option<u32>, reader: Option<&str>, force: bool) -> CliResult<()> {
+fn reset(selection: super::Selection<'_>, force: bool) -> CliResult<()> {
     if !force {
         if !confirm(
             "This will delete all FIDO credentials, including FIDO U2F credentials, and the FIDO2 PIN. Proceed?",
         )? {
             return Err("FIDO reset aborted".into());
         }
-        println!("Remove and re-insert your CanoKey, then press Enter.");
+        println!("Remove your CanoKey, reconnect it over USB or present Air again over NFC, then press Enter.");
         println!("(The reset command is only accepted within about 10 seconds after insertion.)");
         read_line()?;
     }
-    let mut link = FidoLink::connect(device, reader)?;
-    link.run(|exchange| fido::reset(exchange))?;
+    let mut link = FidoLink::connect(selection)?;
+    if let FidoLink::Pcsc(target) = &link {
+        target.profile.check_ctap_reset_transport().map_err(|e| format!("FIDO reset unavailable over this link ({e}). Use --medium usb for a direct USB connection or --medium nfc for Air."))?;
+    }
+    link.run(|ctap| ctap.reset())?;
     println!("FIDO application data reset.");
     Ok(())
 }
 
-fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) -> CliResult<()> {
-    let mut link = FidoLink::connect(device, reader)?;
-    let info = link.run(|exchange| fido::get_info(exchange))?;
+fn access(selection: super::Selection<'_>, command: &AccessCommand) -> CliResult<()> {
+    let mut link = FidoLink::connect(selection)?;
+    let info = link.run(|ctap| ctap.get_info())?;
     let client_pin_set = info
         .options()
         .and_then(|options| options.iter().find(|(name, _)| name == "clientPin"))
@@ -622,8 +656,8 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                 None => prompt_new_pin(minimum)?,
             };
             validate_new_pin(&new_pin, minimum)?;
-            let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-            link.run(|exchange| fido::set_pin(&session, new_pin.as_bytes(), exchange))?;
+            let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+            link.run(|ctap| ctap.set_pin(&session, new_pin.as_bytes()))?;
             println!("FIDO2 PIN set.");
             Ok(())
         }
@@ -640,10 +674,8 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                 None => prompt_new_pin(minimum)?,
             };
             validate_new_pin(&new_pin, minimum)?;
-            let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-            link.run(|exchange| {
-                fido::change_pin(&session, pin.as_bytes(), new_pin.as_bytes(), exchange)
-            })?;
+            let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+            link.run(|ctap| ctap.change_pin(&session, pin.as_bytes(), new_pin.as_bytes()))?;
             println!("FIDO2 PIN changed.");
             Ok(())
         }
@@ -653,18 +685,20 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             force_change,
             pin,
         } => {
+            if rp_ids.iter().any(|id| !(1..=254).contains(&id.len())) {
+                return Err("each --rp-id must contain 1 to 254 UTF-8 bytes".into());
+            }
             if !client_pin_set {
                 return Err("a FIDO2 PIN must be set first".into());
             }
             let token = config_token(&mut link, protocol, super::secret_str(pin))?;
-            link.run(|exchange| {
-                fido::set_min_pin_length(
+            link.run(|ctap| {
+                ctap.set_min_pin_length(
                     &token,
                     protocol,
                     *length,
                     force_change.then_some(true),
                     rp_ids.clone(),
-                    exchange,
                 )
             })?;
             println!("Minimum PIN length set to {length}.");
@@ -679,14 +713,13 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                 None => super::prompt_password("Enter the FIDO2 PIN: ")?,
             };
             // A pinUvAuthToken request with an RP binding verifies the PIN.
-            let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-            link.run(|exchange| {
-                fido::pin_token(
+            let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+            link.run(|ctap| {
+                ctap.pin_token(
                     &session,
                     pin.as_bytes(),
                     Permissions::GET_ASSERTION,
                     Some("ckman.example.com"),
-                    exchange,
                 )
             })?;
             println!("PIN verified.");
@@ -697,15 +730,8 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                 return Err("a FIDO2 PIN must be set first".into());
             }
             let token = config_token(&mut link, protocol, super::secret_str(pin))?;
-            link.run(|exchange| {
-                fido::set_min_pin_length(
-                    &token,
-                    protocol,
-                    minimum as u8,
-                    Some(true),
-                    vec![],
-                    exchange,
-                )
+            link.run(|ctap| {
+                ctap.set_min_pin_length(&token, protocol, minimum as u8, Some(true), vec![])
             })?;
             println!("The user will be required to change the PIN.");
             Ok(())
@@ -713,11 +739,11 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
     }
 }
 
-fn config(device: Option<u32>, reader: Option<&str>, command: &ConfigCommand) -> CliResult<()> {
+fn config(selection: super::Selection<'_>, command: &ConfigCommand) -> CliResult<()> {
     match command {
         ConfigCommand::ToggleAlwaysUv { pin } => {
-            let mut link = FidoLink::connect(device, reader)?;
-            let info = link.run(|exchange| fido::get_info(exchange))?;
+            let mut link = FidoLink::connect(selection)?;
+            let info = link.run(|ctap| ctap.get_info())?;
             let options = info.options();
             let always_uv = options
                 .and_then(|options| options.iter().find(|(name, _)| name == "alwaysUv"))
@@ -734,7 +760,7 @@ fn config(device: Option<u32>, reader: Option<&str>, command: &ConfigCommand) ->
             }
             let protocol = fido::preferred_protocol(&info);
             let token = config_token(&mut link, protocol, super::secret_str(pin))?;
-            link.run(|exchange| fido::toggle_always_uv(&token, protocol, exchange))?;
+            link.run(|ctap| ctap.toggle_always_uv(&token, protocol))?;
             println!(
                 "Always Require UV is {}.",
                 if always_uv { "off" } else { "on" }
@@ -742,17 +768,15 @@ fn config(device: Option<u32>, reader: Option<&str>, command: &ConfigCommand) ->
             Ok(())
         }
         ConfigCommand::EnableLongTouchForReset { pin, force } => {
-            if !force
-                && !confirm(
-                    "This is permanent: a FIDO reset will then require holding the touch for up \
-                     to 30 seconds (and always times out over NFC), until a full reset clears \
-                     it. Proceed?",
-                )?
-            {
-                return Err("aborted".into());
+            let mut link = FidoLink::connect(selection)?;
+            if let FidoLink::Pcsc(target) = &link {
+                target
+                    .profile
+                    .capability(canokey::Capability::TouchPolicy)
+                    .require()
+                    .map_err(|_| "long-touch reset requires a physical touch sensor")?;
             }
-            let mut link = FidoLink::connect(device, reader)?;
-            let info = link.run(|exchange| fido::get_info(exchange))?;
+            let info = link.run(|ctap| ctap.get_info())?;
             if info
                 .options()
                 .and_then(|options| options.iter().find(|(name, _)| name == "authnrCfg"))
@@ -761,9 +785,12 @@ fn config(device: Option<u32>, reader: Option<&str>, command: &ConfigCommand) ->
             {
                 return Err("authenticator configuration is not supported on this CanoKey".into());
             }
+            if !force && !confirm("Require a long touch for FIDO reset? Only a full FIDO reset can clear this setting.")? {
+                return Err("aborted".into());
+            }
             let protocol = fido::preferred_protocol(&info);
             let token = config_token(&mut link, protocol, super::secret_str(pin))?;
-            link.run(|exchange| fido::enable_long_touch_for_reset(&token, protocol, exchange))?;
+            link.run(|ctap| ctap.enable_long_touch_for_reset(&token, protocol))?;
             println!("Long touch for reset is enabled.");
             Ok(())
         }
@@ -779,14 +806,13 @@ fn config_token(
         Some(pin) => super::SecretString::new(pin.to_string()),
         None => super::prompt_password("Enter the FIDO2 PIN: ")?,
     };
-    let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-    link.run(|exchange| {
-        fido::pin_token(
+    let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+    link.run(|ctap| {
+        ctap.pin_token(
             &session,
             pin.as_bytes(),
             Permissions::AUTHENTICATOR_CONFIG,
             None,
-            exchange,
         )
     })
 }
@@ -800,14 +826,13 @@ fn credman_token(
         Some(pin) => super::SecretString::new(pin.to_string()),
         None => super::prompt_password("Enter the FIDO2 PIN: ")?,
     };
-    let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-    link.run(|exchange| {
-        fido::pin_token(
+    let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+    link.run(|ctap| {
+        ctap.pin_token(
             &session,
             pin.as_bytes(),
             Permissions::CREDENTIAL_MANAGEMENT,
             None,
-            exchange,
         )
     })
 }
@@ -821,14 +846,13 @@ fn blob_token(
         Some(pin) => super::SecretString::new(pin.to_string()),
         None => super::prompt_password("Enter the FIDO2 PIN: ")?,
     };
-    let session = link.run(|exchange| fido::key_agreement(protocol, exchange))?;
-    link.run(|exchange| {
-        fido::pin_token(
+    let session = link.run(|ctap| ctap.key_agreement(protocol))?;
+    link.run(|ctap| {
+        ctap.pin_token(
             &session,
             pin.as_bytes(),
             Permissions::LARGE_BLOB_WRITE,
             None,
-            exchange,
         )
     })
 }
@@ -854,16 +878,15 @@ fn enumerate(
     protocol: PinUvAuthProtocol,
     token: &canokey::ctap::pin::PinToken,
 ) -> CliResult<Vec<CredRow>> {
-    let metadata = link.run(|exchange| fido::creds_metadata(token, protocol, exchange))?;
+    let metadata = link.run(|ctap| ctap.creds_metadata(token, protocol))?;
     if metadata.existing_resident_credentials_count == 0 {
         return Ok(Vec::new());
     }
-    let rps = link.run(|exchange| fido::enumerate_rps(token, protocol, exchange))?;
+    let rps = link.run(|ctap| ctap.enumerate_rps(token, protocol))?;
     let mut rows = Vec::new();
     for rp in rps {
-        let credentials = link.run(|exchange| {
-            fido::enumerate_credentials(token, protocol, rp.rp_id_hash, false, exchange)
-        })?;
+        let credentials =
+            link.run(|ctap| ctap.enumerate_credentials(token, protocol, rp.rp_id_hash, false))?;
         for credential in credentials {
             let (user_id, user_name, display_name) = match &credential.user {
                 Some(user) => (
@@ -903,16 +926,12 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-fn credentials(
-    device: Option<u32>,
-    reader: Option<&str>,
-    command: &CredentialsCommand,
-) -> CliResult<()> {
+fn credentials(selection: super::Selection<'_>, command: &CredentialsCommand) -> CliResult<()> {
     match command {
         CredentialsCommand::List { pin, csv } => {
-            let mut link = FidoLink::connect(device, reader)?;
+            let mut link = FidoLink::connect(selection)?;
             let protocol = {
-                let info = link.run(|exchange| fido::get_info(exchange))?;
+                let info = link.run(|ctap| ctap.get_info())?;
                 fido::preferred_protocol(&info)
             };
             let token = credman_token(&mut link, protocol, super::secret_str(pin))?;
@@ -964,9 +983,9 @@ fn credentials(
             force,
         } => {
             let query = credential_query(credential_id)?;
-            let mut link = FidoLink::connect(device, reader)?;
+            let mut link = FidoLink::connect(selection)?;
             let protocol = {
-                let info = link.run(|exchange| fido::get_info(exchange))?;
+                let info = link.run(|ctap| ctap.get_info())?;
                 fido::preferred_protocol(&info)
             };
             let token = credman_token(&mut link, protocol, super::secret_str(pin))?;
@@ -993,7 +1012,7 @@ fn credentials(
             // Same token as the enumeration: one PIN prompt covers both.
             let descriptor =
                 PublicKeyCredentialDescriptor::new("public-key", row.credential_id.clone());
-            link.run(|exchange| fido::delete_credential(&token, protocol, &descriptor, exchange))?;
+            link.run(|ctap| ctap.delete_credential(&token, protocol, &descriptor))?;
             println!("Credential deleted.");
             Ok(())
         }
@@ -1005,9 +1024,9 @@ fn credentials(
             force,
         } => {
             let query = credential_query(credential_id)?;
-            let mut link = FidoLink::connect(device, reader)?;
+            let mut link = FidoLink::connect(selection)?;
             let protocol = {
-                let info = link.run(|exchange| fido::get_info(exchange))?;
+                let info = link.run(|ctap| ctap.get_info())?;
                 fido::preferred_protocol(&info)
             };
             let token = credman_token(&mut link, protocol, super::secret_str(pin))?;
@@ -1046,9 +1065,7 @@ fn credentials(
             }
             let descriptor =
                 PublicKeyCredentialDescriptor::new("public-key", row.credential_id.clone());
-            link.run(|exchange| {
-                fido::update_user_information(&token, protocol, &descriptor, &user, exchange)
-            })?;
+            link.run(|ctap| ctap.update_user_information(&token, protocol, &descriptor, &user))?;
             println!("Credential user updated.");
             Ok(())
         }
@@ -1070,6 +1087,9 @@ mod tests {
              "Es256, Ed25519, SM2 (COSE -48, configured)"),
             ("3.0.1 (SM2 disabled)", None, &[-7, -8], None,
              "Es256, Ed25519", "Es256, Ed25519"),
+            ("4.0.0 defaults", Some(400), &[-48, -65537], Some(-65537),
+             "MlDsa44, SM2 (COSE -65537, CanoKey ID)",
+             "MlDsa44, SM2 (COSE -65537, configured)"),
             ("4.0.0", Some(400), &[-7, -8, -35, -53, -49, -48, -50, -54], Some(-54),
              "Es256, Ed25519, Es384, Ed448, MlDsa65, MlDsa44, MlDsa87, SM2 (COSE -54, CanoKey ID)",
              "Es256, Ed25519, Es384, Ed448, MlDsa65, MlDsa44, MlDsa87, SM2 (COSE -54, configured)"),
@@ -1101,8 +1121,8 @@ mod tests {
                 Ok(response)
             }).unwrap();
             assert!(transcript.next().is_none());
-            assert_eq!(format_algorithms(&info, None).as_deref(), Some(inferred), "{firmware}");
-            assert_eq!(format_algorithms(&info, Some(configured)).as_deref(), Some(verified), "{firmware}");
+            assert_eq!(format_algorithms(&info, None, None).as_deref(), Some(inferred), "{firmware}");
+            assert_eq!(format_algorithms(&info, Some(configured), None).as_deref(), Some(verified), "{firmware}");
         }
         // An authoritative custom ID overrides even a standard COSE name.
         assert_eq!(
@@ -1128,7 +1148,7 @@ mod tests {
                 pin: None,
                 force: true,
             };
-            let error = blobs(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+            let error = blobs(crate::commands::Selection::test_reader(), &command).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }

@@ -39,7 +39,8 @@ pub enum PivCommand {
         #[command(flatten)]
         mgmt: MgmtArgs,
     },
-    /// Reset the PIV application, deleting all keys, certificates and PINs.
+    /// Reset PIV keys, certificates and PINs. Firmware 4.0.x retains the F9 key
+    /// and certificate, and restores the default algorithm map, F9 policies and label.
     Reset {
         /// Do not ask for confirmation.
         #[arg(long)]
@@ -181,7 +182,7 @@ pub enum PivCommand {
 pub enum AccessCommand {
     /// Set PIN/PUK retry limits, resetting both to the factory defaults.
     SetRetries {
-        /// PIN retry count (1-15).
+        /// PIN retry count (1-10 on firmware 4.0.x, 1-15 on 3.1.x).
         #[arg(value_parser = clap::value_parser!(u8).range(1..=15))]
         pin_retries: u8,
         /// PUK retry count (1-15).
@@ -200,7 +201,7 @@ pub enum AccessCommand {
         /// Current PIN (prompted when omitted).
         #[arg(short = 'P', long, value_parser = crate::commands::secret_arg)]
         pin: Option<crate::commands::SecretString>,
-        /// New PIN (prompted when omitted).
+        /// New PIN (6-8 ASCII digits on 4.0.x, prompted when omitted).
         #[arg(short, long, value_parser = crate::commands::secret_arg)]
         new_pin: Option<crate::commands::SecretString>,
     },
@@ -252,7 +253,7 @@ pub enum AccessCommand {
         /// Current PUK (prompted when omitted).
         #[arg(short, long, value_parser = crate::commands::secret_arg)]
         puk: Option<crate::commands::SecretString>,
-        /// New PIN (prompted when omitted).
+        /// New PIN (6-8 ASCII digits on 4.0.x, prompted when omitted).
         #[arg(short = 'n', long, value_parser = crate::commands::secret_arg)]
         new_pin: Option<crate::commands::SecretString>,
     },
@@ -264,7 +265,7 @@ pub enum KeysCommand {
     ///
     /// Occupied slots require explicit overwrite confirmation (default: no).
     Generate {
-        /// PIV slot (9a, 9c, 9d, 9e, 82-95, or f9; f9 requires ecc-p256).
+        /// PIV slot (9a, 9c, 9d, 9e, 82-95, or f9; f9 requires ecc-p256 on 3.1.x or ecc-p384 on 4.0.x).
         #[arg(value_parser = parse_key_reference)]
         slot: KeyReference,
         /// File to write the public key to ('-' for stdout).
@@ -325,7 +326,7 @@ pub enum KeysCommand {
         /// Ordinary PIV slot containing a key generated on the device.
         #[arg(value_parser = parse_slot)]
         slot: Slot,
-        /// One P-256 PEM/DER root certificate, replacing the built-in CanoKey
+        /// One P-256 or P-384 PEM/DER root certificate, replacing the built-in CanoKey
         /// PIV Root CA No. 1. No system roots or network lookup are used.
         #[arg(long, value_name = "FILE")]
         ca: Option<std::path::PathBuf>,
@@ -597,9 +598,9 @@ pub struct PinArgs {
     pin: Option<crate::commands::SecretString>,
 }
 
-pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>, command: &PivCommand) -> CliResult<()> {
     match command {
-        PivCommand::Info => info(device, reader),
+        PivCommand::Info => info(selection),
         PivCommand::SetChuid { guid, mgmt } => {
             let guid = match guid {
                 Some(guid) => *guid,
@@ -611,7 +612,7 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
                     guid
                 }
             };
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
             session.run(|profile, exchange| {
@@ -629,7 +630,7 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
                     card_id
                 }
             };
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
             session.run(|profile, exchange| {
@@ -639,12 +640,12 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
             Ok(())
         }
         PivCommand::Reset { force, admin_pin } => {
-            reset(device, reader, *force, super::secret_str(admin_pin))
+            reset(selection, *force, super::secret_str(admin_pin))
         }
-        PivCommand::Access { command } => access(device, reader, command),
-        PivCommand::Keys { command } => keys(device, reader, command),
-        PivCommand::Certificates { command } => certificates(device, reader, command),
-        PivCommand::Objects { command } => objects(device, reader, command),
+        PivCommand::Access { command } => access(selection, command),
+        PivCommand::Keys { command } => keys(selection, command),
+        PivCommand::Certificates { command } => certificates(selection, command),
+        PivCommand::Objects { command } => objects(selection, command),
         PivCommand::Sign {
             slot,
             input,
@@ -652,25 +653,25 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
             hash,
             raw,
             pin,
-        } => sign(device, reader, *slot, input, output, *hash, *raw, pin),
+        } => sign(selection, *slot, input, output, *hash, *raw, pin),
         PivCommand::Decrypt {
             slot,
             input,
             output,
             pin,
-        } => decrypt(device, reader, *slot, input, output, pin),
+        } => decrypt(selection, *slot, input, output, pin),
         PivCommand::Derive {
             slot,
             peer_public_key,
             output,
             pin,
-        } => derive(device, reader, *slot, peer_public_key, output, pin),
+        } => derive(selection, *slot, peer_public_key, output, pin),
         PivCommand::Decapsulate {
             slot,
             ciphertext,
             output,
             pin,
-        } => decapsulate(device, reader, *slot, ciphertext, output, pin),
+        } => decapsulate(selection, *slot, ciphertext, output, pin),
         PivCommand::AgreeSm2 {
             slot,
             peer_static,
@@ -682,8 +683,7 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
             peer_id,
             pin,
         } => agree_sm2(
-            device,
-            reader,
+            selection,
             *slot,
             peer_static,
             peer_ephemeral,
@@ -694,8 +694,8 @@ pub fn run(device: Option<u32>, reader: Option<&str>, command: &PivCommand) -> C
             peer_id.as_deref(),
             pin,
         ),
-        PivCommand::Random { length, output } => random(device, reader, *length, output.as_deref()),
-        PivCommand::Logout => logout(device, reader),
+        PivCommand::Random { length, output } => random(selection, *length, output.as_deref()),
+        PivCommand::Logout => logout(selection),
     }
 }
 
@@ -754,8 +754,7 @@ fn run_with_pin<T>(
 
 #[allow(clippy::too_many_arguments)]
 fn sign(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: Slot,
     input: &str,
     output: &str,
@@ -764,7 +763,7 @@ fn sign(
     pin: &PinArgs,
 ) -> CliResult<()> {
     let data = read_input(input)?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
     let signature = if raw {
         #[derive(Clone, Copy)]
@@ -819,8 +818,7 @@ fn sign(
 }
 
 fn decrypt(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: Slot,
     input: &str,
     output: &str,
@@ -828,7 +826,7 @@ fn decrypt(
 ) -> CliResult<()> {
     let ciphertext = read_input(input)?;
     let mut destination = SecretOutput::new(output)?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
     if !matches!(
         algorithm,
@@ -852,8 +850,7 @@ fn decrypt(
 }
 
 fn derive(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: Slot,
     peer_public_key: &str,
     output: &str,
@@ -861,7 +858,7 @@ fn derive(
 ) -> CliResult<()> {
     let peer = read_input(peer_public_key)?;
     let mut destination = SecretOutput::new(output)?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
     if !matches!(
         algorithm,
@@ -883,8 +880,7 @@ fn derive(
 }
 
 fn decapsulate(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: Slot,
     ciphertext: &str,
     output: &str,
@@ -892,7 +888,7 @@ fn decapsulate(
 ) -> CliResult<()> {
     let ciphertext = read_input(ciphertext)?;
     let mut destination = SecretOutput::new(output)?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
     if !matches!(
         algorithm,
@@ -917,8 +913,7 @@ fn decapsulate(
 
 #[allow(clippy::too_many_arguments)]
 fn agree_sm2(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     slot: Slot,
     peer_static: &str,
     peer_ephemeral: &str,
@@ -941,7 +936,7 @@ fn agree_sm2(
     let user_id = parse_id(user_id, "--user-id")?;
     let peer_id = parse_id(peer_id, "--peer-id")?;
     let mut destination = SecretOutput::new(key_output)?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let algorithm = slot_algorithm(&mut session, slot)?;
     if algorithm != Algorithm::Sm2 {
         return Err("agree-sm2 requires an SM2 key in the slot".into());
@@ -976,14 +971,9 @@ fn agree_sm2(
     Ok(())
 }
 
-fn random(
-    device: Option<u32>,
-    reader: Option<&str>,
-    length: usize,
-    output: Option<&str>,
-) -> CliResult<()> {
+fn random(selection: super::Selection<'_>, length: usize, output: Option<&str>) -> CliResult<()> {
     let mut destination = output.map(SecretOutput::new).transpose()?;
-    let mut session = PivSession::connect(device, reader)?;
+    let mut session = PivSession::connect(selection)?;
     let bytes = session.run(|profile, exchange| piv::random(profile, length, exchange))?;
     match output {
         Some(path) => {
@@ -998,8 +988,8 @@ fn random(
     Ok(())
 }
 
-fn logout(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
-    let mut session = PivSession::connect(device, reader)?;
+fn logout(selection: super::Selection<'_>) -> CliResult<()> {
+    let mut session = PivSession::connect(selection)?;
     session.run(|profile, exchange| piv::logout(profile, exchange))?;
     println!("PIV PIN verification state cleared.");
     Ok(())
@@ -1042,8 +1032,29 @@ fn into_metadata_fields(metadata: Metadata) -> canokey::piv::MetadataFields {
 }
 
 fn validate_key_provisioning(reference: KeyReference, algorithm: Algorithm) -> CliResult<()> {
-    if reference == KeyReference::Attestation && algorithm != Algorithm::EccP256 {
-        return Err("the F9 attestation key only supports P-256; use --algorithm ecc-p256".into());
+    if reference == KeyReference::Attestation
+        && !matches!(algorithm, Algorithm::EccP256 | Algorithm::EccP384)
+    {
+        return Err("the F9 attestation key only supports P-256 on 3.1.x or P-384 on 4.0.x".into());
+    }
+    Ok(())
+}
+
+fn check_f9_algorithm(
+    profile: &canokey::DeviceProfile,
+    slot: KeyReference,
+    algorithm: Algorithm,
+) -> CliResult<()> {
+    if slot == KeyReference::Attestation {
+        let required = profile.piv_attestation_algorithm()?;
+        if algorithm != required {
+            let name = if required == Algorithm::EccP384 {
+                "ecc-p384"
+            } else {
+                "ecc-p256"
+            };
+            return Err(format!("F9 on this firmware requires {name}").into());
+        }
     }
     Ok(())
 }
@@ -1069,7 +1080,7 @@ fn parse_key_reference(text: &str) -> Result<KeyReference, String> {
     }
 }
 
-fn parse_slot(text: &str) -> Result<Slot, String> {
+pub(super) fn parse_slot(text: &str) -> Result<Slot, String> {
     match text.to_ascii_lowercase().as_str() {
         "9a" => Ok(Slot::Authentication),
         "9c" => Ok(Slot::Signature),
@@ -1141,7 +1152,7 @@ fn write_output(path: &str, data: &[u8]) -> CliResult<()> {
     Ok(())
 }
 
-fn describe_piv(error: &PivError<io::Error>) -> String {
+pub(super) fn describe_piv(error: &PivError<io::Error>) -> String {
     match error {
         PivError::Random(error) => format!("failed to generate randomness: {error}"),
         PivError::ManagementKeyUpdate { stage, source } => format!(
@@ -1173,6 +1184,10 @@ fn describe_piv_drive(error: &DriveError<io::Error>) -> String {
                 Some(SecretReference::ManagementKey) => "incorrect management key".to_string(),
                 _ => "authentication failed".to_string(),
             },
+            ErrorKind::InvalidPin => {
+                "invalid PIV PIN or PUK. Firmware 4.0.x requires a PIN of 6-8 ASCII digits"
+                    .to_string()
+            }
             ErrorKind::PinBlocked => match error.reference {
                 Some(SecretReference::Puk) => "the PUK is blocked".to_string(),
                 _ => "the PIN is blocked".to_string(),
@@ -1237,10 +1252,21 @@ struct PivSession {
     target: Target,
 }
 
+fn checked_pin(profile: &canokey::DeviceProfile, bytes: &[u8]) -> CliResult<Pin> {
+    profile.validate_piv_pin(bytes).map_err(|_| {
+        if super::firmware_4_0(profile) {
+            "PIV PIN must contain 6-8 ASCII digits on firmware 4.0.x"
+        } else {
+            "PIV PIN must be 6-8 bytes"
+        }
+    })?;
+    Pin::from_bytes(bytes).map_err(|_| "PIV PIN must be 6-8 bytes".into())
+}
+
 impl PivSession {
-    fn connect(device: Option<u32>, reader: Option<&str>) -> CliResult<Self> {
+    fn connect(selection: super::Selection<'_>) -> CliResult<Self> {
         let pcsc = Pcsc::establish()?;
-        let target = single_target(&pcsc, device, reader)?;
+        let target = single_target(&pcsc, selection)?;
         Ok(Self { target })
     }
 
@@ -1369,7 +1395,7 @@ impl PivSession {
                 piv::derive_management_key(pin.as_bytes(), &salt).as_slice(),
             )
             .map_err(|_| "derived management key is invalid")?;
-            let pin = Pin::from_bytes(pin.as_bytes()).map_err(|_| "PIN must be 6-8 bytes")?;
+            let pin = checked_pin(&self.target.profile, pin.as_bytes())?;
             return Ok(ResolvedManagement {
                 key,
                 pin: Some(pin),
@@ -1451,7 +1477,7 @@ impl PivSession {
 
     fn resolve_pin(&mut self, pin: Option<&str>, prompt: &str) -> CliResult<Pin> {
         let pin = self.resolve_pin_string(pin, prompt)?;
-        Pin::from_bytes(pin.as_bytes()).map_err(|_| "PIN must be 6-8 bytes".into())
+        checked_pin(&self.target.profile, pin.as_bytes())
     }
 
     fn resolve_puk(&mut self, puk: Option<&str>) -> CliResult<Puk> {
@@ -1515,8 +1541,8 @@ fn hash_algorithm(arg: HashArg) -> x509::HashAlgorithm {
 
 // --- commands ------------------------------------------------------------------
 
-fn info(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
-    let mut session = PivSession::connect(device, reader)?;
+fn info(selection: super::Selection<'_>) -> CliResult<()> {
+    let mut session = PivSession::connect(selection)?;
     let version = session
         .profile()
         .info()
@@ -1803,17 +1829,16 @@ fn session_algorithm_name(profile: &DeviceProfile, id: u8) -> Option<&'static st
     })
 }
 
-fn reset(
-    device: Option<u32>,
-    reader: Option<&str>,
-    force: bool,
-    admin_pin: Option<&str>,
-) -> CliResult<()> {
+fn reset(selection: super::Selection<'_>, force: bool, admin_pin: Option<&str>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
-    if !force
-        && !confirm("This will delete all stored PIV data and restore factory settings. Proceed?")?
-    {
+    let mut target = single_target(&pcsc, selection)?;
+    let retains_f9 = super::firmware_4_0(&target.profile);
+    let description = if retains_f9 {
+        "PIV reset deletes ordinary keys and certificates and resets the algorithm map, F9 policies and label. The F9 key and certificate are retained."
+    } else {
+        "PIV reset removes stored PIV credentials and restores factory settings."
+    };
+    if !force && !confirm(&format!("{description} Proceed?"))? {
         return Err("PIV reset aborted".into());
     }
     let pin = admin_pin
@@ -1824,7 +1849,10 @@ fn reset(
             target.connection.exchange(command)
         })
     })?;
-    println!("Reset complete. All PIV data has been cleared from the CanoKey.");
+    println!("PIV reset complete.");
+    if retains_f9 {
+        println!("The F9 key and certificate were retained. The algorithm map, F9 policies and label were reset.");
+    }
     println!("Your CanoKey now has the default PIN, PUK and Management Key:");
     println!("\tPIN:\t123456");
     println!("\tPUK:\t12345678");
@@ -1835,7 +1863,7 @@ fn reset(
     Ok(())
 }
 
-fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) -> CliResult<()> {
+fn access(selection: super::Selection<'_>, command: &AccessCommand) -> CliResult<()> {
     match command {
         AccessCommand::SetRetries {
             pin_retries,
@@ -1844,7 +1872,12 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             pin,
             force,
         } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
+            let profile = &session.target.profile;
+            if super::firmware_4_0(profile) && *pin_retries > 10 {
+                return Err("firmware 4.0.x accepts 1-10 PIN retries and 1-15 PUK retries".into());
+            }
+            profile.validate_piv_retry_limits(*pin_retries, *puk_retries)?;
             ensure_pin_reset_safe(&mut session)?;
             if !force
                 && !confirm(
@@ -1893,7 +1926,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::ChangePin { pin, new_pin } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let old = match pin {
                 Some(pin) => pin.clone(),
                 None => super::prompt_password("Enter current PIN: ")?,
@@ -1909,6 +1942,8 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                     entered
                 }
             };
+            checked_pin(&session.target.profile, old.as_bytes())?;
+            checked_pin(&session.target.profile, new.as_bytes())?;
             session.run(|profile, exchange| {
                 piv::change_pin_synced(profile, old.as_bytes(), new.as_bytes(), exchange)
             })?;
@@ -1916,7 +1951,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::ChangePuk { puk, new_puk } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let old = session.resolve_puk(super::secret_str(puk))?;
             let new = match new_puk {
                 Some(puk) => {
@@ -1949,7 +1984,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             if new_management_key.is_some() && *generate {
                 return Err("--new-management-key conflicts with --generate".into());
             }
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let algorithm = match algorithm {
                 Some(MgmtAlgorithmArg::Tdes) => ManagementKeyAlgorithm::Tdes,
                 Some(MgmtAlgorithmArg::Aes192) => ManagementKeyAlgorithm::Aes192,
@@ -2037,7 +2072,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::UnblockPin { puk, new_pin } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             ensure_pin_reset_safe(&mut session)?;
             let puk = session.resolve_puk(super::secret_str(puk))?;
             let new = match new_pin {
@@ -2051,7 +2086,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
                     entered
                 }
             };
-            let new = Pin::from_bytes(new.as_bytes()).map_err(|_| "PIN must be 6-8 bytes")?;
+            let new = checked_pin(&session.target.profile, new.as_bytes())?;
             session.run(|profile, exchange| piv::unblock_pin(profile, puk, new, exchange))?;
             println!("PIN unblocked and set.");
             Ok(())
@@ -2059,7 +2094,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
     }
 }
 
-fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> CliResult<()> {
+fn keys(selection: super::Selection<'_>, command: &KeysCommand) -> CliResult<()> {
     match command {
         KeysCommand::Generate {
             slot,
@@ -2078,7 +2113,8 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
                     public_key_output,
                 ))?)
             };
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
+            check_f9_algorithm(&session.target.profile, *slot, key_algorithm(*algorithm))?;
             session.confirm_key_replacement(*slot)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
@@ -2126,7 +2162,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             mgmt,
         } => {
             let mut outputs = prepare_batch_outputs(slots, output_dir, *format)?;
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             session.confirm_key_replacements(slots)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
@@ -2188,7 +2224,8 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             let material = imported
                 .piv_material()
                 .map_err(|error| format!("{error}"))?;
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
+            check_f9_algorithm(&session.target.profile, *slot, imported.algorithm)?;
             session.confirm_key_replacement(*slot)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
@@ -2224,7 +2261,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             certificate,
             format,
         } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let der = session.run(|profile, exchange| piv::attest(profile, *slot, exchange))?;
             let data = match format {
                 EncodingArg::Pem => x509::pem_encode("CERTIFICATE", &der),
@@ -2246,7 +2283,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
                 None => piv::attestation::decode_root(piv::attestation::CANOKEY_PIV_ROOT)?,
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let verified = session.run(|profile, exchange| {
                 piv::verify_attestation(profile, *slot, &root, now, exchange)
             })?;
@@ -2265,7 +2302,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             Ok(())
         }
         KeysCommand::Info { slot } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let fields = match slot {
                 KeyReference::Key(slot) => session
                     .run(|profile, exchange| {
@@ -2316,7 +2353,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             if *slot == KeyReference::Attestation && *verify {
                 return Err("--verify is only supported for ordinary PIV key slots".into());
             }
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let fields = session.run(|profile, exchange| match slot {
                 KeyReference::Key(slot) => piv::metadata(
                     profile,
@@ -2365,7 +2402,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             Ok(())
         }
         KeysCommand::Move { source, dest, mgmt } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
             session.run(|profile, exchange| {
@@ -2379,7 +2416,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             Ok(())
         }
         KeysCommand::Delete { slot, mgmt } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
             session.run(|profile, exchange| {
@@ -2571,11 +2608,7 @@ fn read_signing_public_key(path: &str, hash: HashArg) -> CliResult<keys::Importe
     Ok(parsed)
 }
 
-fn certificates(
-    device: Option<u32>,
-    reader: Option<&str>,
-    command: &CertificatesCommand,
-) -> CliResult<()> {
+fn certificates(selection: super::Selection<'_>, command: &CertificatesCommand) -> CliResult<()> {
     match command {
         CertificatesCommand::Import {
             slot,
@@ -2584,7 +2617,7 @@ fn certificates(
         } => {
             let data = super::input::read_secret(certificate)?;
             let parsed = super::parse_certificate_input(&data)?;
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let public = match slot {
                 piv::CertificateReference::Key(slot) => {
                     optional_piv(session.run_typed(|profile, exchange| {
@@ -2633,7 +2666,7 @@ fn certificates(
             certificate,
             format,
         } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let cert = session
                 .run(|profile, exchange| piv::read_certificate_at(profile, *slot, exchange))?;
             let data = match format {
@@ -2669,7 +2702,7 @@ fn certificates(
                 .as_ref()
                 .map(|path| read_signing_public_key(path, *hash))
                 .transpose()?;
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let metadata = session.run(|profile, exchange| {
                 piv::metadata(
                     profile,
@@ -2760,7 +2793,7 @@ fn certificates(
                     csr_output,
                 ))?)
             };
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let metadata = session.run(|profile, exchange| {
                 piv::metadata(
                     profile,
@@ -2801,7 +2834,7 @@ fn certificates(
             Ok(())
         }
         CertificatesCommand::Delete { slot, mgmt } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             session.confirm_certificate_change(*slot, overwrite::CertificateChange::Delete)?;
             let management =
                 session.resolve_management(super::secret_str(&mgmt.management_key), None)?;
@@ -2824,10 +2857,10 @@ fn parse_name_slot(text: &str) -> Result<piv::ContainerNameReference, String> {
     }
 }
 
-fn objects(device: Option<u32>, reader: Option<&str>, command: &ObjectsCommand) -> CliResult<()> {
+fn objects(selection: super::Selection<'_>, command: &ObjectsCommand) -> CliResult<()> {
     match command {
         ObjectsCommand::Name { slot, name, mgmt } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             match name {
                 None => {
                     let text = session
@@ -2860,11 +2893,11 @@ fn objects(device: Option<u32>, reader: Option<&str>, command: &ObjectsCommand) 
             output,
             pin,
         } => {
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             let access = match &pin.pin {
-                Some(pin) => canokey::piv::Access::Pin(
-                    Pin::from_bytes(pin.as_bytes()).map_err(|_| "PIN must be 6-8 bytes")?,
-                ),
+                Some(pin) => {
+                    canokey::piv::Access::Pin(checked_pin(&session.target.profile, pin.as_bytes())?)
+                }
                 None => canokey::piv::Access::None,
             };
             let data = session
@@ -2879,7 +2912,7 @@ fn objects(device: Option<u32>, reader: Option<&str>, command: &ObjectsCommand) 
             mgmt,
         } => {
             let data = read_input(data)?;
-            let mut session = PivSession::connect(device, reader)?;
+            let mut session = PivSession::connect(selection)?;
             if let Some(reference) = piv::CertificateReference::from_object_id(*object_id) {
                 session
                     .confirm_certificate_change(reference, overwrite::CertificateChange::Replace)?;
@@ -3008,6 +3041,27 @@ mod tests {
     }
 
     #[test]
+    fn f9_curve_and_pin_validation_follow_the_connected_firmware() {
+        use canokey::compatibility::{DeviceObservations, PivApplicationVersion};
+        let f9 = KeyReference::Attestation;
+        for (version, applet, expected, wrong) in [
+            ("3.1.2", [6, 0, 0], Algorithm::EccP256, Algorithm::EccP384),
+            ("4.0.0", [6, 1, 0], Algorithm::EccP384, Algorithm::EccP256),
+        ] {
+            let mut obs = DeviceObservations::new(version.as_bytes().to_vec());
+            obs.piv_version = Some(PivApplicationVersion(applet));
+            let profile = canokey::DeviceProfile::from_observations(obs).unwrap();
+            validate_key_provisioning(f9, expected).unwrap();
+            check_f9_algorithm(&profile, f9, expected).unwrap();
+            assert!(check_f9_algorithm(&profile, f9, wrong).is_err());
+            assert_eq!(
+                checked_pin(&profile, b"abc123").is_err(),
+                version == "4.0.0"
+            );
+        }
+    }
+
+    #[test]
     fn f9_invalid_algorithm_and_private_verification_fail_before_device_access() {
         let mgmt = MgmtArgs {
             management_key: None,
@@ -3021,7 +3075,7 @@ mod tests {
             format: EncodingArg::Pem,
             mgmt,
         };
-        assert!(keys(None, Some("nonexistent-audit-reader"), &command)
+        assert!(keys(crate::commands::Selection::test_reader(), &command)
             .unwrap_err()
             .to_string()
             .contains("only supports P-256"));
@@ -3032,7 +3086,7 @@ mod tests {
             verify: true,
             pin: PinArgs { pin: None },
         };
-        assert!(keys(None, Some("nonexistent-audit-reader"), &command)
+        assert!(keys(crate::commands::Selection::test_reader(), &command)
             .unwrap_err()
             .to_string()
             .contains("ordinary PIV key slots"));
@@ -3044,8 +3098,7 @@ mod tests {
         let path = directory.0.join("root.pem");
         std::fs::write(&path, b"invalid root").unwrap();
         let error = keys(
-            None,
-            Some("nonexistent-audit-reader"),
+            crate::commands::Selection::test_reader(),
             &KeysCommand::VerifyAttest {
                 slot: Slot::Authentication,
                 ca: Some(path),
@@ -3068,14 +3121,13 @@ mod tests {
         let input = input.to_str().unwrap();
         let output = directory.0.to_str().unwrap();
         let pin = PinArgs { pin: None };
-        let reader = Some("nonexistent-audit-reader");
+        let selection = crate::commands::Selection::test_reader();
         let errors = [
-            decrypt(None, reader, Slot::KeyManagement, input, output, &pin).unwrap_err(),
-            derive(None, reader, Slot::KeyManagement, input, output, &pin).unwrap_err(),
-            decapsulate(None, reader, Slot::KeyManagement, input, output, &pin).unwrap_err(),
+            decrypt(selection, Slot::KeyManagement, input, output, &pin).unwrap_err(),
+            derive(selection, Slot::KeyManagement, input, output, &pin).unwrap_err(),
+            decapsulate(selection, Slot::KeyManagement, input, output, &pin).unwrap_err(),
             agree_sm2(
-                None,
-                reader,
+                selection,
                 Slot::KeyManagement,
                 input,
                 input,
@@ -3087,7 +3139,7 @@ mod tests {
                 &pin,
             )
             .unwrap_err(),
-            random(None, reader, 32, Some(output)).unwrap_err(),
+            random(selection, 32, Some(output)).unwrap_err(),
         ];
         for error in errors {
             assert!(error.to_string().contains("not a regular file"), "{error}");
@@ -3107,7 +3159,7 @@ mod tests {
             },
             pin: PinArgs { pin: None },
         };
-        let error = certificates(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+        let error = certificates(crate::commands::Selection::test_reader(), &command).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<x509::X509Error>(),
             Some(x509::X509Error::TimeRange)
@@ -3154,7 +3206,7 @@ mod tests {
             ];
             for command in commands {
                 let error =
-                    certificates(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+                    certificates(crate::commands::Selection::test_reader(), &command).unwrap_err();
                 assert!(!error.to_string().contains("reader"), "{error}");
             }
         }
@@ -3180,15 +3232,15 @@ mod tests {
             pin: PinArgs { pin: None },
         };
         for invalid in [&directory.0, &directory.0.join("missing/csr.pem")] {
-            let error = certificates(None, Some("nonexistent-audit-reader"), &command(invalid))
+            let error = certificates(crate::commands::Selection::test_reader(), &command(invalid))
                 .unwrap_err();
             assert!(!error.to_string().contains("reader"), "{error}");
         }
         let existing = directory.0.join("existing.pem");
         std::fs::write(&existing, b"previous CSR").unwrap();
         for output in [&existing, &public_path] {
-            let error =
-                certificates(None, Some("nonexistent-audit-reader"), &command(output)).unwrap_err();
+            let error = certificates(crate::commands::Selection::test_reader(), &command(output))
+                .unwrap_err();
             // CI may have no running PC/SC service; either connection failure
             // must preserve the prepared destination and input.
             assert!(
@@ -3250,7 +3302,7 @@ mod tests {
                 management_key: None,
             },
         };
-        let error = keys(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+        let error = keys(crate::commands::Selection::test_reader(), &command).unwrap_err();
         assert!(error
             .to_string()
             .contains("only RSA keys with public exponent 65537"));
@@ -3274,7 +3326,7 @@ mod tests {
                     management_key: None,
                 },
             };
-            let error = keys(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+            let error = keys(crate::commands::Selection::test_reader(), &command).unwrap_err();
             assert!(!error.to_string().contains("reader"));
         }
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
@@ -3296,14 +3348,14 @@ mod tests {
         };
         for slots in [vec![], vec![Slot::Authentication; 2]] {
             let command = make_command(slots, directory.0.display().to_string());
-            let error = keys(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+            let error = keys(crate::commands::Selection::test_reader(), &command).unwrap_err();
             assert!(error.to_string().contains("no duplicate slots"));
         }
         let command = make_command(
             vec![Slot::Authentication],
             directory.0.join("missing-directory").display().to_string(),
         );
-        let error = keys(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+        let error = keys(crate::commands::Selection::test_reader(), &command).unwrap_err();
         assert!(error.downcast_ref::<io::Error>().is_some());
 
         let original = directory.0.join("9a.pem");
@@ -3313,7 +3365,7 @@ mod tests {
             vec![Slot::Authentication, Slot::Signature],
             directory.0.display().to_string(),
         );
-        let error = keys(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+        let error = keys(crate::commands::Selection::test_reader(), &command).unwrap_err();
         assert!(error.to_string().contains("output is not a regular file"));
         assert_eq!(std::fs::read(original).unwrap(), b"original public key");
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 2);
@@ -3366,7 +3418,7 @@ mod tests {
             ];
             for command in commands {
                 let error =
-                    certificates(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+                    certificates(crate::commands::Selection::test_reader(), &command).unwrap_err();
                 // The request must not read stdin, connect or prompt for a PIN.
                 assert!(error.downcast_ref::<x509::X509Error>().is_some(), "{error}");
             }

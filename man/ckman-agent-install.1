@@ -1,0 +1,37 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH ckman-agent-install 1  ckman 
+.SH NAME
+ckman\-agent\-install \- Install a socket\-activated agent for the current user
+.SH SYNOPSIS
+\fBckman\-agent\-install\fR [\fB\-\-identity\fR] [\fB\-\-cache\fR] [\fB\-\-certificate\fR] [\fB\-\-destination\fR] [\fB\-\-known\-hosts\fR] [\fB\-\-wait\fR] [\fB\-\-askpass\fR] [\fB\-\-idle\-timeout\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+.SH DESCRIPTION
+Install a socket\-activated agent for the current user
+.SH OPTIONS
+.TP
+\fB\-\-identity\fR \fI<SLOT[+SLOT]>\fR
+One PIV slot or a composite pair, e.g. 82 or 9a+9c. Repeat for distinct identities
+.TP
+\fB\-\-cache\fR \fI<FILE>\fR
+Start offline with public identities and reader settings from an agent cache
+.TP
+\fB\-\-certificate\fR \fI<FILE>\fR
+OpenSSH user certificate matching an enrolled key. Repeat for other keys
+.TP
+\fB\-\-destination\fR \fI<PATH>\fR
+Allow an exact [user@]host or jump>[user@]host path. Repeat for alternatives
+.TP
+\fB\-\-known\-hosts\fR \fI<FILE>\fR
+Source of trusted host keys for \-\-destination. Defaults to ~/.ssh/known_hosts
+.TP
+\fB\-\-wait\fR \fI<WAIT>\fR [default: 30]
+Seconds to wait for the card after approval. Zero disables waiting
+.TP
+\fB\-\-askpass\fR \fI<PATH>\fR
+Absolute path to a trusted SSH_ASKPASS helper
+.TP
+\fB\-\-idle\-timeout\fR \fI<IDLE_TIMEOUT>\fR [default: 300]
+Exit after this many seconds without clients. Zero keeps serving
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

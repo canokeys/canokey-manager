@@ -323,16 +323,16 @@ pub enum EncodingArg {
     Der,
 }
 
-pub fn run(device: Option<u32>, reader: Option<&str>, command: &OpenPgpCommand) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>, command: &OpenPgpCommand) -> CliResult<()> {
     match command {
-        OpenPgpCommand::Info => info(device, reader),
+        OpenPgpCommand::Info => info(selection),
         OpenPgpCommand::Reset { force, admin_pin } => {
-            reset(device, reader, *force, super::secret_str(admin_pin))
+            reset(selection, *force, super::secret_str(admin_pin))
         }
-        OpenPgpCommand::Access { command } => access(device, reader, command),
-        OpenPgpCommand::Cardholder { command } => cardholder(device, reader, command),
-        OpenPgpCommand::Keys { command } => keys(device, reader, command),
-        OpenPgpCommand::Certificates { command } => certificates(device, reader, command),
+        OpenPgpCommand::Access { command } => access(selection, command),
+        OpenPgpCommand::Cardholder { command } => cardholder(selection, command),
+        OpenPgpCommand::Keys { command } => keys(selection, command),
+        OpenPgpCommand::Certificates { command } => certificates(selection, command),
     }
 }
 
@@ -414,9 +414,9 @@ struct OpenPgpSession {
 }
 
 impl OpenPgpSession {
-    fn connect(device: Option<u32>, reader: Option<&str>) -> CliResult<Self> {
+    fn connect(selection: super::Selection<'_>) -> CliResult<Self> {
         let pcsc = Pcsc::establish()?;
-        let target = single_target(&pcsc, device, reader)?;
+        let target = single_target(&pcsc, selection)?;
         Ok(Self { target })
     }
 
@@ -579,8 +579,8 @@ fn optional_record<T, E>(result: Result<T, DriveError<E>>) -> Result<Option<T>, 
     }
 }
 
-fn info(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
-    let mut session = OpenPgpSession::connect(device, reader)?;
+fn info(selection: super::Selection<'_>) -> CliResult<()> {
+    let mut session = OpenPgpSession::connect(selection)?;
     let data =
         session.run(|profile, exchange| openpgp::read_application_data(profile, exchange))?;
     if let Some(aid) = data.aid()? {
@@ -654,14 +654,9 @@ fn info(device: Option<u32>, reader: Option<&str>) -> CliResult<()> {
     Ok(())
 }
 
-fn reset(
-    device: Option<u32>,
-    reader: Option<&str>,
-    force: bool,
-    admin_pin: Option<&str>,
-) -> CliResult<()> {
+fn reset(selection: super::Selection<'_>, force: bool, admin_pin: Option<&str>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     if !force
         && !confirm(
             "This will delete all stored OpenPGP keys and data and restore factory settings. Proceed?",
@@ -685,7 +680,7 @@ fn reset(
     Ok(())
 }
 
-fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) -> CliResult<()> {
+fn access(selection: super::Selection<'_>, command: &AccessCommand) -> CliResult<()> {
     match command {
         AccessCommand::SetRetries {
             pin_retries,
@@ -694,7 +689,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             admin_pin,
             force,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             println!(
                 "WARNING: This resets the PIN and Admin PIN to their factory defaults (the Reset Code is unchanged)."
@@ -721,7 +716,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::ChangePin { pin, new_pin } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let old = OpenPgpSession::pin(super::secret_str(pin), "Enter PIN")?;
             let new = match new_pin {
                 Some(pin) => OpenPgpSession::pin(Some(pin.as_str()), "Enter PIN")?,
@@ -737,7 +732,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             admin_pin,
             new_admin_pin,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let old = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             let new = match new_admin_pin {
                 Some(pin) => OpenPgpSession::admin(Some(pin.as_str()), "Enter Admin PIN")?,
@@ -757,7 +752,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             if *clear && reset_code.is_some() {
                 return Err("--clear cannot be combined with --reset-code".into());
             }
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             let code = if *clear {
                 None
@@ -784,7 +779,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             if reset_code.is_some() && admin_pin.is_some() {
                 return Err("only one of --reset-code and --admin-pin may be used".into());
             }
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let new = match new_pin {
                 Some(pin) => OpenPgpSession::pin(Some(pin.as_str()), "Enter PIN")?,
                 None => OpenPgpSession::new_password("New PIN", 6, "PIN")?,
@@ -817,7 +812,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::SetSignaturePolicy { policy, admin_pin } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             let reuse = *policy == SignaturePolicyArg::Once;
             session.run(|profile, exchange| {
@@ -827,7 +822,7 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
             Ok(())
         }
         AccessCommand::SetTouchCache { seconds, admin_pin } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             session.run(|profile, exchange| {
                 openpgp::set_touch_cache_time(profile, *seconds, admin, exchange)
@@ -838,12 +833,8 @@ fn access(device: Option<u32>, reader: Option<&str>, command: &AccessCommand) ->
     }
 }
 
-fn cardholder(
-    device: Option<u32>,
-    reader: Option<&str>,
-    command: &CardholderCommand,
-) -> CliResult<()> {
-    let mut session = OpenPgpSession::connect(device, reader)?;
+fn cardholder(selection: super::Selection<'_>, command: &CardholderCommand) -> CliResult<()> {
+    let mut session = OpenPgpSession::connect(selection)?;
     let (label, value) = match command {
         CardholderCommand::SetName { name, .. } => {
             if name.len() > 39 {
@@ -897,10 +888,10 @@ fn cardholder(
     Ok(())
 }
 
-fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> CliResult<()> {
+fn keys(selection: super::Selection<'_>, command: &KeysCommand) -> CliResult<()> {
     match command {
         KeysCommand::Info { key } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let slot = slot_of(*key);
             let data = session
                 .run(|profile, exchange| openpgp::read_application_data(profile, exchange))?;
@@ -936,7 +927,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             algorithm,
             admin_pin,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let slot = slot_of(*key);
             if let Some(algorithm) = algorithm {
                 validate_generation_algorithm(session.profile(), slot, algorithm_of(*algorithm))?;
@@ -970,7 +961,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             let imported = super::parse_private_key_input(&data, password)?;
             validate_import_algorithm(imported.algorithm, *algorithm, slot_of(*key))?;
             let material = imported.openpgp_key().map_err(|error| format!("{error}"))?;
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let slot = slot_of(*key);
             let admin =
                 OpenPgpSession::admin_string(super::secret_str(admin_pin), "Enter Admin PIN")?;
@@ -995,7 +986,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             public_key_output,
             format,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let slot = slot_of(*key);
             let public = session
                 .run(|profile, exchange| openpgp::read_public_key(profile, slot, exchange))?;
@@ -1020,7 +1011,7 @@ fn keys(device: Option<u32>, reader: Option<&str>, command: &KeysCommand) -> Cli
             admin_pin,
             force,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let slot = slot_of(*key);
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             let policy_name = format!("{policy:?}").to_lowercase();
@@ -1107,11 +1098,7 @@ fn certificate_der(input: &[u8]) -> CliResult<Vec<u8>> {
         .map_err(|error| format!("invalid certificate: {error}").into())
 }
 
-fn certificates(
-    device: Option<u32>,
-    reader: Option<&str>,
-    command: &CertificatesCommand,
-) -> CliResult<()> {
+fn certificates(selection: super::Selection<'_>, command: &CertificatesCommand) -> CliResult<()> {
     match command {
         CertificatesCommand::Import {
             key,
@@ -1120,7 +1107,7 @@ fn certificates(
         } => {
             let data = super::input::read_secret(certificate)?;
             let der = certificate_der(&data)?;
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             session.run(|profile, exchange| {
                 openpgp::write_certificate(profile, slot_of(*key), der, admin, exchange)
@@ -1136,7 +1123,7 @@ fn certificates(
             certificate,
             format,
         } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let der = session.run(|profile, exchange| {
                 openpgp::read_certificate(profile, slot_of(*key), exchange)
             })?;
@@ -1158,7 +1145,7 @@ fn certificates(
             Ok(())
         }
         CertificatesCommand::Delete { key, admin_pin } => {
-            let mut session = OpenPgpSession::connect(device, reader)?;
+            let mut session = OpenPgpSession::connect(selection)?;
             let admin = OpenPgpSession::admin(super::secret_str(admin_pin), "Enter Admin PIN")?;
             // CanoKey has no certificate-deletion command; an empty PUT clears it.
             session.run(|profile, exchange| {

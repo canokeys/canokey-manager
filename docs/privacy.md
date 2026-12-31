@@ -24,6 +24,17 @@ The CLI does not send this data to CanoKey or any other server, and has no
 telemetry or automatic diagnostic uploads. Package managers and download
 sites handle installation and update traffic under their own policies.
 
+On macOS and Linux, `ckman agent` accepts requests over a local Unix
+socket. Clients can list the selected public keys and request signatures
+over data they supply. A client such as SSH may send the public key and
+signature to a remote host. Enable forwarding only for trusted
+paths. The agent keeps session bindings for the lifetime of each connection
+and prompts for each signature. The prompt may include a login name, pinned
+hostnames and a host key fingerprint.
+
+If you configure an `SSH_ASKPASS` program, it handles the prompt and your
+answer, which may include the PIV PIN. Only use a trusted helper.
+
 Command output can include account names, codes, and device identifiers.
 `ckman --diagnose` prints a local report that can include reader names and
 device serial numbers. If you share output, reports, or logs in a support
@@ -42,8 +53,18 @@ are public.
   OATH password. The storage entry uses the device serial number. Run
   `ckman oath access forget` with the device connected to remove its entry,
   or remove the entry in the operating system's credential manager. The
-  Windows v0.2.0 release uses an in-memory backend and does not retain this
-  access key between runs.
+  default build uses an in-memory backend and discards the access key
+  when the process exits.
+- **SSH agent enrollment.** `agent cache` writes public keys, slot and
+  policy information, reader settings and available device serial to the
+  chosen file. Optional SSH certificates may contain account names, key
+  identifiers, principals and permissions. Destination policies record
+  names in plain text even for hashed known_hosts entries, as well as host
+  key or CA fingerprints. Delete that file to remove the enrollment. `agent install`
+  stores a separate copy in `~/.ckman/agent` and writes a launchd or systemd
+  user configuration containing the executable and any configured helper
+  path. Run `agent uninstall` to remove the managed files. Neither cache
+  contains the PIV PIN or private keys.
 - **In files and shell output.** Export commands write to destinations you
   specify. Optional logging can write to a file via `--log-file`. Full
   smart-card traffic logging can contain sensitive command and response data.

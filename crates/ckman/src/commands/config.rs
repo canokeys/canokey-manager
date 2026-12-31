@@ -17,8 +17,8 @@ pub enum ConfigCommand {
     },
     /// Reset the device to factory defaults, erasing all applets and PINs.
     ///
-    /// This is a full device reset and requires a blocked Admin PIN and a USB connection.
-    /// Follow the LED prompts and touch repeatedly to confirm physical presence.
+    /// Requires a blocked Admin PIN and physical presence. Use --medium usb
+    /// for Canary or --medium nfc with a fresh NFC presentation for Air.
     /// --force skips CLI confirmation only; it does not bypass these requirements.
     Reset {
         /// Do not ask for confirmation.
@@ -103,10 +103,10 @@ pub enum Sm2Command {
             .multiple(true)
     ))]
     Set {
-        /// Replacement COSE curve identifier (e.g. 9 for SM2).
+        /// Replacement COSE curve identifier (defaults to 9 on 3.1.x or -65537 on 4.0.x).
         #[arg(long, allow_negative_numbers = true)]
         curve_id: Option<i32>,
-        /// Replacement COSE algorithm identifier (e.g. -54 for SM2).
+        /// Replacement COSE algorithm identifier (defaults to -54 on 3.1.x or -65537 on 4.0.x).
         #[arg(long, allow_negative_numbers = true)]
         algorithm_id: Option<i32>,
     },
@@ -189,37 +189,31 @@ pub enum KeyboardCommand {
     },
 }
 
-pub fn run(device: Option<u32>, reader: Option<&str>, command: &ConfigCommand) -> CliResult<()> {
+pub fn run(selection: super::Selection<'_>, command: &ConfigCommand) -> CliResult<()> {
     match command {
-        ConfigCommand::Nfc { state } => nfc(device, reader, matches!(state, NfcState::On)),
-        ConfigCommand::Reset { force } => reset(device, reader, *force),
-        ConfigCommand::Info { admin_pin } => info(device, reader, super::secret_str(admin_pin)),
-        ConfigCommand::Led { state } => patch(device, reader, "LED", |p| {
+        ConfigCommand::Nfc { state } => nfc(selection, matches!(state, NfcState::On)),
+        ConfigCommand::Reset { force } => reset(selection, *force),
+        ConfigCommand::Info { admin_pin } => info(selection, super::secret_str(admin_pin)),
+        ConfigCommand::Led { state } => patch(selection, "LED", |p| {
             p.led_on = Some(matches!(state, NfcState::On));
         }),
-        ConfigCommand::NdefReadOnly { state } => patch(device, reader, "NDEF read-only", |p| {
+        ConfigCommand::NdefReadOnly { state } => patch(selection, "NDEF read-only", |p| {
             p.ndef_read_only = Some(matches!(state, NfcState::On));
         }),
-        ConfigCommand::WebusbLanding { state } => {
-            patch(device, reader, "WebUSB landing page", |p| {
-                p.webusb_landing = Some(matches!(state, NfcState::On));
-            })
-        }
-        ConfigCommand::Pass { command } => pass(device, reader, command),
-        ConfigCommand::Ndef { command } => ndef(device, reader, command),
-        ConfigCommand::Keyboard { command } => keyboard(device, reader, command),
-        ConfigCommand::Sm2 { command } => sm2(device, reader, command),
-        ConfigCommand::AdminPin { command } => admin_pin(device, reader, command),
+        ConfigCommand::WebusbLanding { state } => patch(selection, "WebUSB landing page", |p| {
+            p.webusb_landing = Some(matches!(state, NfcState::On));
+        }),
+        ConfigCommand::Pass { command } => pass(selection, command),
+        ConfigCommand::Ndef { command } => ndef(selection, command),
+        ConfigCommand::Keyboard { command } => keyboard(selection, command),
+        ConfigCommand::Sm2 { command } => sm2(selection, command),
+        ConfigCommand::AdminPin { command } => admin_pin(selection, command),
     }
 }
 
-fn admin_pin(
-    device: Option<u32>,
-    reader: Option<&str>,
-    command: &AdminPinCommand,
-) -> CliResult<()> {
+fn admin_pin(selection: super::Selection<'_>, command: &AdminPinCommand) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     match command {
         AdminPinCommand::Change => {
             let current = super::prompt_admin_pin()?;
@@ -251,9 +245,9 @@ fn admin_pin(
     }
 }
 
-fn nfc(device: Option<u32>, reader: Option<&str>, on: bool) -> CliResult<()> {
+fn nfc(selection: super::Selection<'_>, on: bool) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let new_state = with_admin_pin_retry(None, |pin| {
         admin::set_nfc(&target.profile, on, pin, &mut |command| {
             target.connection.exchange(command)
@@ -263,9 +257,31 @@ fn nfc(device: Option<u32>, reader: Option<&str>, on: bool) -> CliResult<()> {
     Ok(())
 }
 
-fn reset(device: Option<u32>, reader: Option<&str>, force: bool) -> CliResult<()> {
+fn reset_presence(profile: &canokey::DeviceProfile) -> CliResult<&'static str> {
+    use canokey::DeviceKind;
+    if profile.capability(Capability::AdminFactoryReset).support != Support::Supported {
+        return Err(match profile.kind() {
+            DeviceKind::Canary => {
+                "Canary factory reset requires a direct USB connection and --medium usb"
+            }
+            DeviceKind::Air => {
+                "Air factory reset requires a fresh NFC presentation and --medium nfc"
+            }
+            _ => "factory reset unavailable for this firmware or card link",
+        }
+        .into());
+    }
+    Ok(if profile.kind() == DeviceKind::Air {
+        "Keep the Air on the NFC reader. A fresh, unused NFC power-on confirmation is required."
+    } else {
+        "Follow the LED prompts and touch the key repeatedly, releasing between touches."
+    })
+}
+
+fn reset(selection: super::Selection<'_>, force: bool) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
+    let presence = reset_presence(&target.profile)?;
     if !force {
         eprintln!("This erases ALL data and credentials on the device and cannot be undone.");
         eprintln!("Factory reset only succeeds while the Admin PIN is blocked.");
@@ -277,7 +293,7 @@ fn reset(device: Option<u32>, reader: Option<&str>, force: bool) -> CliResult<()
             return Err("factory reset aborted".into());
         }
     }
-    eprintln!("Follow the LED prompts and touch the key repeatedly to confirm factory reset.");
+    eprintln!("{presence}");
     admin::factory_reset(&target.profile, &mut |command| {
         target.connection.exchange(command)
     })
@@ -292,24 +308,24 @@ fn describe_factory_reset_error(error: &ckman_core::DriveError<io::Error>) -> St
             if protocol.phase == canokey::Phase::Command
                 && protocol.kind == canokey::ErrorKind::SecurityStatusNotSatisfied =>
         {
-            "Factory reset physical-presence confirmation failed or timed out. Retry config reset over USB and follow the LED prompts, touching the key repeatedly. No PIN authentication is required for factory reset; --force only skips CLI confirmation, not touch confirmation.".to_owned()
+            "Factory reset physical-presence confirmation failed or timed out. Present Air again over NFC or follow the USB touch prompts on other models. No PIN authentication is required for factory reset; --force skips only the CLI confirmation.".to_owned()
         }
         ckman_core::DriveError::Protocol(protocol)
             if protocol.phase == canokey::Phase::Command
                 && protocol.kind == canokey::ErrorKind::ConditionsNotSatisfied =>
         {
-            "Full device reset refused: resetting all applets and PINs requires a blocked Admin PIN and a USB connection (NFC is not supported). Ensure the Admin PIN is blocked, connect via USB, then retry config reset. --force only skips confirmation; it does not bypass this requirement.".to_owned()
+            "Full device reset refused: resetting all applets and PINs requires a blocked Admin PIN and the correct card link (USB for Canary, NFC for Air). --force only skips confirmation.".to_owned()
         }
         _ => describe_drive_error(error),
     }
 }
 
-fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> CliResult<()> {
+fn info(selection: super::Selection<'_>, admin_pin: Option<&str>) -> CliResult<()> {
     let pin = admin_pin
         .map(|pin| admin::Pin::from_bytes(pin.as_bytes()))
         .transpose()?;
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     // READ CONFIG sits behind the firmware's Admin-PIN gate on every layout
     // before 3.1. Do not prompt for the Admin PIN from a read-only status
     // command: prompting from a non-interactive runner fails on /dev/tty
@@ -333,10 +349,30 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
     .map_err(|error| describe_drive_error(&error))?;
     match &configuration {
         AdminConfiguration::Modern(config) => {
-            println!("LED:                  {}", on_off(config.led_on()));
-            println!("NDEF:                 {}", enabled(config.ndef_enabled()));
-            println!("NDEF read-only:       {}", yes_no(config.ndef_read_only()));
-            println!("WebUSB landing page:  {}", on_off(config.webusb_landing()));
+            let hw = target.profile.capabilities();
+            let state = |support, value| {
+                if support == Support::Unsupported {
+                    "unavailable"
+                } else {
+                    value
+                }
+            };
+            println!(
+                "LED:                  {}",
+                state(hw.led, on_off(config.led_on()))
+            );
+            println!(
+                "NDEF:                 {}",
+                state(hw.ndef, enabled(config.ndef_enabled()))
+            );
+            println!(
+                "NDEF read-only:       {}",
+                state(hw.ndef, yes_no(config.ndef_read_only()))
+            );
+            println!(
+                "WebUSB landing page:  {}",
+                state(hw.webusb, on_off(config.webusb_landing()))
+            );
             let features = config.features();
             println!("Applet features (raw 0x{features:02x}):");
             for (bit, name) in [
@@ -347,7 +383,12 @@ fn info(device: Option<u32>, reader: Option<&str>, admin_pin: Option<&str>) -> C
                 (4, "PIV over NFC"),
                 (5, "WebAuthn"),
             ] {
-                println!("  {name:<18}{}", on_off(features & (1 << bit) != 0));
+                let value = if hw.feature_mask() & (1 << bit) == 0 {
+                    "unavailable"
+                } else {
+                    on_off(features & (1 << bit) != 0)
+                };
+                println!("  {name:<18}{value}");
             }
             if features & !0x3f != 0 {
                 println!("  (unknown feature bits set: 0x{:02x})", features & !0x3f);
@@ -456,13 +497,12 @@ fn yes_no(value: bool) -> &'static str {
 /// reads the current state, writes only fields that differ, and refuses
 /// unsafe overwrites when unknown feature bits are present.
 fn patch(
-    device: Option<u32>,
-    reader: Option<&str>,
+    selection: super::Selection<'_>,
     name: &str,
     edit: impl FnOnce(&mut admin::ConfigurationPatch),
 ) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     let mut patch = admin::ConfigurationPatch::default();
     edit(&mut patch);
     with_admin_pin_retry(None, |pin| {
@@ -507,7 +547,7 @@ fn pass_hmac_key(hex: &str) -> CliResult<Vec<u8>> {
         .collect()
 }
 
-fn pass(device: Option<u32>, reader: Option<&str>, command: &PassCommand) -> CliResult<()> {
+fn pass(selection: super::Selection<'_>, command: &PassCommand) -> CliResult<()> {
     let supplied_hmac_key = match command {
         PassCommand::Set {
             kind: PassKindArg::Hmac,
@@ -517,7 +557,7 @@ fn pass(device: Option<u32>, reader: Option<&str>, command: &PassCommand) -> Cli
         _ => None,
     };
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     match command {
         PassCommand::Info => {
             let slots = with_admin_pin_retry(None, |pin| {
@@ -586,17 +626,20 @@ fn pass(device: Option<u32>, reader: Option<&str>, command: &PassCommand) -> Cli
     }
 }
 
-fn ndef(device: Option<u32>, reader: Option<&str>, command: &NdefCommand) -> CliResult<()> {
+fn ndef(selection: super::Selection<'_>, command: &NdefCommand) -> CliResult<()> {
     use ckman_core::ndef;
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     match command {
         NdefCommand::Read => {
-            let capability =
-                ndef::read_capability(&mut |command| target.connection.exchange(command))
-                    .map_err(|error| describe_drive_error(&error))?;
-            let message = ndef::read_message(&mut |command| target.connection.exchange(command))
-                .map_err(|error| describe_drive_error(&error))?;
+            let capability = ndef::read_capability_with_profile(&target.profile, &mut |command| {
+                target.connection.exchange(command)
+            })
+            .map_err(|error| describe_drive_error(&error))?;
+            let message = ndef::read_message_with_profile(&target.profile, &mut |command| {
+                target.connection.exchange(command)
+            })
+            .map_err(|error| describe_drive_error(&error))?;
             println!("NDEF message: {} byte(s)", message.len());
             println!("  max message length: {}", capability.max_message_length);
             println!("  read-only:          {}", yes_no(capability.read_only));
@@ -623,17 +666,19 @@ fn ndef(device: Option<u32>, reader: Option<&str>, command: &NdefCommand) -> Cli
             } else {
                 std::fs::read(file)?
             };
-            ndef::write_message(&message, &mut |command| target.connection.exchange(command))
-                .map_err(|error| describe_drive_error(&error))?;
+            ndef::write_message_with_profile(&target.profile, &message, &mut |command| {
+                target.connection.exchange(command)
+            })
+            .map_err(|error| describe_drive_error(&error))?;
             println!("NDEF message written ({} byte(s)).", message.len());
             Ok(())
         }
     }
 }
 
-fn keyboard(device: Option<u32>, reader: Option<&str>, command: &KeyboardCommand) -> CliResult<()> {
+fn keyboard(selection: super::Selection<'_>, command: &KeyboardCommand) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     match command {
         KeyboardCommand::Layout => {
             let layout = with_admin_pin_retry(None, |pin| {
@@ -705,9 +750,9 @@ fn keyboard(device: Option<u32>, reader: Option<&str>, command: &KeyboardCommand
     }
 }
 
-fn sm2(device: Option<u32>, reader: Option<&str>, command: &Option<Sm2Command>) -> CliResult<()> {
+fn sm2(selection: super::Selection<'_>, command: &Option<Sm2Command>) -> CliResult<()> {
     let pcsc = Pcsc::establish()?;
-    let mut target = single_target(&pcsc, device, reader)?;
+    let mut target = single_target(&pcsc, selection)?;
     if let Some(Sm2Command::Set {
         curve_id,
         algorithm_id,
@@ -755,6 +800,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn factory_reset_requires_explicit_card_link_on_canary_and_air() {
+        use canokey::{compatibility::DeviceObservations, ConnectionMedium::*};
+        for (name, link, prompt) in [("Canary", Usb, "touch"), ("Air", Nfc, "NFC")] {
+            let mut obs = DeviceObservations::new(b"4.0.0".to_vec());
+            obs.model = Some(name.into());
+            let profile = canokey::DeviceProfile::from_observations(obs).unwrap();
+            assert!(reset_presence(&profile)
+                .unwrap_err()
+                .to_string()
+                .contains("--medium"));
+            let ready = profile.with_medium(link).unwrap();
+            assert!(reset_presence(&ready).unwrap().contains(prompt));
+            if name == "Canary" {
+                assert!(reset_presence(&profile.with_medium(Nfc).unwrap()).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn reset_status_errors_explain_reset_conditions_without_prompting_for_pin() {
         use canokey::compatibility::DeviceObservations;
         let profile =
@@ -767,7 +831,7 @@ mod tests {
             ),
             (
                 [0x69, 0x85],
-                "requires a blocked Admin PIN and a USB connection",
+                "requires a blocked Admin PIN and the correct card link",
             ),
         ] {
             let mut commands = Vec::new();
@@ -841,7 +905,7 @@ mod tests {
                 enter: false,
                 admin_pin: None,
             };
-            let error = pass(None, Some("nonexistent-audit-reader"), &command).unwrap_err();
+            let error = pass(crate::commands::Selection::test_reader(), &command).unwrap_err();
             assert!(error.to_string().contains("40 hex characters"));
         }
     }

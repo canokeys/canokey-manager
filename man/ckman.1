@@ -4,7 +4,7 @@
 .SH NAME
 ckman \- Configure your CanoKey via the command line
 .SH SYNOPSIS
-\fBckman\fR [\fB\-d\fR|\fB\-\-device\fR] [\fB\-r\fR|\fB\-\-reader\fR] [\fB\-l\fR|\fB\-\-log\-level\fR] [\fB\-\-log\-file\fR] [\fB\-\-diagnose\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBckman\fR [\fB\-d\fR|\fB\-\-device\fR] [\fB\-r\fR|\fB\-\-reader\fR] [\fB\-\-medium\fR] [\fB\-l\fR|\fB\-\-log\-level\fR] [\fB\-\-log\-file\fR] [\fB\-\-diagnose\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Configure your CanoKey via the command line
 .SH OPTIONS
@@ -14,6 +14,19 @@ Specify which CanoKey to interact with by serial number (decimal, as shown by `c
 .TP
 \fB\-r\fR, \fB\-\-reader\fR \fI<NAME>\fR
 Specify a CanoKey by smart card reader name (case\-insensitive substring)
+.TP
+\fB\-\-medium\fR \fI<MEDIUM>\fR
+Card link for the selected device. Use nfc for a contactless reader, even when the reader itself connects over USB
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+usb
+.IP \(bu 2
+nfc
+.RE
 .TP
 \fB\-l\fR, \fB\-\-log\-level\fR \fI<LEVEL>\fR
 Enable logging at the given verbosity level
@@ -30,6 +43,9 @@ Print help
 \fB\-V\fR, \fB\-\-version\fR
 Print version
 .SH SUBCOMMANDS
+.TP
+ckman\-agent(1)
+Use PIV keys as OpenSSH signing identities
 .TP
 ckman\-info(1)
 Show general information about the device

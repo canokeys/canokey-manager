@@ -43,24 +43,28 @@ pub fn run() -> std::process::ExitCode {
         eprintln!();
         return std::process::ExitCode::FAILURE;
     };
+    let selection = commands::Selection {
+        device: cli.device,
+        reader: cli.reader.as_deref(),
+        medium: match cli.medium {
+            Some(cli::Medium::Usb) => canokey::ConnectionMedium::Usb,
+            Some(cli::Medium::Nfc) => canokey::ConnectionMedium::Nfc,
+            None => canokey::ConnectionMedium::Unknown,
+        },
+    };
     let result = match command {
-        Commands::Info => commands::info::run(cli.device, cli.reader.as_deref()),
-        Commands::List { serials } => {
-            commands::list::run(*serials, cli.device, cli.reader.as_deref())
-        }
-        Commands::Config { command } => {
-            commands::config::run(cli.device, cli.reader.as_deref(), command)
-        }
-        Commands::Oath { command } => {
-            commands::oath::run(cli.device, cli.reader.as_deref(), command)
-        }
-        Commands::Piv { command } => commands::piv::run(cli.device, cli.reader.as_deref(), command),
-        Commands::Openpgp { command } => {
-            commands::openpgp::run(cli.device, cli.reader.as_deref(), command)
-        }
-        Commands::Fido { command } => {
-            commands::fido::run(cli.device, cli.reader.as_deref(), command)
-        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Commands::Agent { command } => match commands::agent::run(selection, command) {
+            Ok(status) => return status,
+            Err(error) => Err(error),
+        },
+        Commands::Info => commands::info::run(selection),
+        Commands::List { serials } => commands::list::run(*serials, selection),
+        Commands::Config { command } => commands::config::run(selection, command),
+        Commands::Oath { command } => commands::oath::run(selection, command),
+        Commands::Piv { command } => commands::piv::run(selection, command),
+        Commands::Openpgp { command } => commands::openpgp::run(selection, command),
+        Commands::Fido { command } => commands::fido::run(selection, command),
         Commands::Completions { shell } => {
             use std::io::Write as _;
             let mut command = <Cli as clap::CommandFactory>::command();

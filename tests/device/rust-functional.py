@@ -14,6 +14,7 @@ import hmac
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -81,9 +82,12 @@ class Suite:
     def __init__(self, binary, reader, work):
         self.binary, self.reader, self.work = str(binary), reader, work
         self.cases = []
+        # USB/IP currently pins a pre-release build (6ed34c2) with PIV 6.0.0.
+        # It shares the 4.0.0 Admin version with the PIV 6.1.0 release.
+        self.early_build = os.environ.get('CANOKEY_CORE_SHA') == '6ed34c231ae79f75d906dc1e859ef42a78ab06f5'
 
     def run(self, label, *args, failure=None, input=None):
-        result = subprocess.run([self.binary, '--reader', self.reader, *map(str, args)],
+        result = subprocess.run([self.binary, '--reader', self.reader, '--medium', 'usb', *map(str, args)],
                                 input=input, capture_output=True, timeout=120)
         output = result.stdout.decode(errors='replace')
         error = result.stderr.decode(errors='replace')
@@ -96,7 +100,7 @@ class Suite:
         return output
 
     def prompt(self, label, args, answers):
-        child = pexpect.spawn(self.binary, ['--reader', self.reader, *map(str, args)],
+        child = pexpect.spawn(self.binary, ['--reader', self.reader, '--medium', 'usb', *map(str, args)],
                               encoding='utf-8', timeout=60, echo=False)
         try:
             for prompt, answer in answers:
@@ -156,27 +160,40 @@ class Suite:
         assert rows['60/oracle-increasing'].strip() in {
             self.otp(secret, step, 'sha1', 6) for step in range(before // 60, after // 60 + 1)
         }
-        # A zero challenge still succeeds only if the filtered query left the
-        # unrelated increasing account untouched.
+        # Challenge 1 remains usable only if filtering left this record alone.
+        # Avoid repeating a wall-clock step on increasing credentials.
         with Card(self.reader) as card:
             card.select('A0000005272101')
-            card.command(0xA2, p2=1, data=tlv(0x71, b'120/unmatched-increasing') + tlv(0x74, bytes(8)))
-        self.run('OATH all mixed-period calculation', 'oath', 'accounts', 'code')
-        for name, period in increasing:
-            before = int(time.time()) // period
-            code = self.run(f'OATH {period}s increasing account remains usable',
-                            'oath', 'accounts', 'code', name, '--single').strip()
-            after = int(time.time()) // period
-            assert code in {self.otp(secret, step, 'sha1', 6) for step in range(before, after + 1)}
-            self.run(f'OATH {period}s increasing cleanup', 'oath', 'accounts', 'delete', name, '--force')
+            request = tlv(0x71, b'120/unmatched-increasing') + tlv(0x74, (1).to_bytes(8, 'big'))
+            card.command(0xA2, p2=1, data=request)
+            if not self.early_build:
+                card.command(0xA2, p2=1, data=request, expected=0x6982)
+        self.run('OATH 60s increasing cleanup', 'oath', 'accounts', 'delete', increasing[0][0], '--force')
+        before = int(time.time()) // 120
+        output = self.run('OATH all mixed-period calculation', 'oath', 'accounts', 'code')
+        after = int(time.time()) // 120
+        rows = dict(line.split(None, 1) for line in output.strip().splitlines())
+        assert rows[increasing[1][0]].strip() in {
+            self.otp(secret, step, 'sha1', 6) for step in range(before, after + 1)
+        }
+        self.run('OATH 120s increasing cleanup', 'oath', 'accounts', 'delete', increasing[1][0], '--force')
         self.run('OATH URI import', 'oath', 'accounts', 'uri',
                  f'otpauth://hotp/CI:counter?secret={encoded}&issuer=CI&counter=1&digits=6')
         assert 'CI:counter' in self.run('OATH account list', 'oath', 'accounts', 'list', '--oath-type', '--period')
+        self.run('OATH force alone cannot replace HOTP', 'oath', 'accounts', 'uri',
+                 f'otpauth://hotp/CI:counter?secret={encoded}&issuer=CI&counter=10&digits=6',
+                 '--force', failure='--overwrite')
         for counter in range(1, 4):
             code = self.run(f'OATH HOTP counter {counter}', 'oath', 'accounts', 'code', 'CI:counter', '--single').strip()
             # The URI counter is the next RFC 4226 moving factor, not the
             # device's internal stored counter before its pre-increment.
             assert code == self.otp(secret, counter, 'sha1', 6), repr(code)
+        if not self.early_build:
+            self.run('OATH confirmed HOTP replacement', 'oath', 'accounts', 'uri',
+                     f'otpauth://hotp/CI:counter?secret={encoded}&issuer=CI&counter=10&digits=6',
+                     '--overwrite', input=b'yes\n')
+            code = self.run('OATH replaced HOTP counter', 'oath', 'accounts', 'code', 'CI:counter', '--single')
+            assert code.strip() == self.otp(secret, 10, 'sha1', 6)
         self.run('OATH rename', 'oath', 'accounts', 'rename', 'CI:counter', 'CI:renamed', '--force')
         assert 'CI:renamed' in self.run('OATH rename readback', 'oath', 'accounts', 'list')
         self.run('OATH short default', 'oath', 'accounts', 'set-default', 'CI:renamed', '--slot', 'short')
@@ -286,7 +303,7 @@ class Suite:
         os.close(read_fd)
         try:
             result = subprocess.run(
-                [self.binary, '--reader', self.reader, 'piv', 'random', '1', '-'],
+                [self.binary, '--reader', self.reader, '--medium', 'usb', 'piv', 'random', '1', '-'],
                 stdout=write_fd, stderr=subprocess.PIPE, timeout=30)
         finally:
             os.close(write_fd)
@@ -295,28 +312,49 @@ class Suite:
         self.cases.append('PIV binary stdout closed pipe')
         print('PASS PIV binary stdout closed pipe', flush=True)
         # Provision a throwaway attestation signer using the firmware F9 slot.
-        signer = ec.generate_private_key(ec.SECP256R1())
+        signer = ec.generate_private_key(ec.SECP256R1() if self.early_build else ec.SECP384R1())
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Test PIV issuer')])
         # An INTEGER above 128 bits with DER sign padding.
         issuer_serial = (1 << 151) + 0xab
-        issuer = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+        root_key = ec.generate_private_key(ec.SECP256R1())
+        root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Test PIV root')])
+        root = (x509.CertificateBuilder().subject_name(root_name).issuer_name(root_name)
+                .public_key(root_key.public_key()).serial_number(1)
+                .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+                .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+                .sign(root_key, hashes.SHA256()))
+        root_file = self.work / 'piv-root.pem'
+        root_file.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+        issuer = (x509.CertificateBuilder().subject_name(name).issuer_name(root_name)
                   .public_key(signer.public_key()).serial_number(issuer_serial)
                   .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
                   .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
-                  .sign(signer, hashes.SHA256()))
-        with Card(self.reader) as card:
-            card.select('a000000308000010000100')
-            metadata = card.command(0xF7, p2=0x9B)
-            assert metadata[:2] == b'\x01\x01'
-            algorithm = metadata[2]
-            challenge = card.command(0x87, algorithm, 0x9B, tlv(0x7C, tlv(0x81, b'')))
-            block = algorithms.AES(bytes.fromhex(DEFAULT_MANAGEMENT_KEY)) if algorithm == 0x0A else TripleDES(bytes.fromhex(DEFAULT_MANAGEMENT_KEY))
-            assert len(challenge[4:]) == block.block_size // 8
-            cipher = Cipher(block, modes.ECB()).encryptor()
-            card.command(0x87, algorithm, 0x9B, tlv(0x7C, tlv(0x82, cipher.update(challenge[4:]) + cipher.finalize())))
-            card.command(0xFE, 0x11, 0xF9, tlv(0x06, signer.private_numbers().private_value.to_bytes(32, 'big')))
-            container = tlv(0x70, issuer.public_bytes(serialization.Encoding.DER)) + tlv(0x71, b'\0') + tlv(0xFE, b'')
-            card.command(0xDB, 0x3F, 0xFF, tlv(0x5C, bytes.fromhex('5fff01')) + tlv(0x53, container))
+                  .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                  .sign(root_key, hashes.SHA256()))
+        if self.early_build:
+            # Only the pinned prototype accepts a 32-byte F9 scalar on 4.0.
+            with Card(self.reader) as card:
+                card.select('a000000308000010000100')
+                metadata = card.command(0xF7, p2=0x9B)
+                assert metadata[:2] == b'\x01\x01'
+                algorithm = metadata[2]
+                challenge = card.command(0x87, algorithm, 0x9B, tlv(0x7C, tlv(0x81, b'')))
+                block = algorithms.AES(bytes.fromhex(DEFAULT_MANAGEMENT_KEY)) if algorithm == 0x0A else TripleDES(bytes.fromhex(DEFAULT_MANAGEMENT_KEY))
+                assert len(challenge[4:]) == block.block_size // 8
+                cipher = Cipher(block, modes.ECB()).encryptor()
+                card.command(0x87, algorithm, 0x9B, tlv(0x7C, tlv(0x82, cipher.update(challenge[4:]) + cipher.finalize())))
+                card.command(0xFE, 0x11, 0xF9, tlv(0x06, signer.private_numbers().private_value.to_bytes(32, 'big')))
+                container = tlv(0x70, issuer.public_bytes(serialization.Encoding.DER)) + tlv(0x71, b'\0') + tlv(0xFE, b'')
+                card.command(0xDB, 0x3F, 0xFF, tlv(0x5C, bytes.fromhex('5fff01')) + tlv(0x53, container))
+        else:
+            signer_file = self.work / 'f9.pem'
+            signer_file.write_bytes(signer.private_bytes(serialization.Encoding.PEM,
+                                    serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            self.run('PIV F9 import P-384', 'piv', 'keys', 'import', 'f9', signer_file, *management, input=b'yes\n')
+            cert_file.write_bytes(issuer.public_bytes(serialization.Encoding.PEM))
+            self.run('PIV F9 certificate import', 'piv', 'certificates', 'import', 'f9', cert_file, *management,
+                     input=b'yes\n')
         info = self.run('PIV attestation certificate serial in decimal', 'piv', 'info')
         f9_info = info.split('Slot   f9 (Attestation):', 1)[1]
         assert [line.split(':', 1)[1].strip() for line in f9_info.splitlines()
@@ -326,6 +364,7 @@ class Suite:
         attested = x509.load_pem_x509_certificate(cert_file.read_bytes())
         signer.public_key().verify(attested.signature, attested.tbs_certificate_bytes, ec.ECDSA(attested.signature_hash_algorithm))
         assert attested.public_key().public_numbers() == serialization.load_pem_public_key(public_file.read_bytes()).public_numbers()
+        self.run('PIV verify fresh attestation', 'piv', 'keys', 'verify-attest', '9e', '--ca', root_file)
         # Legacy policy claims a stored key, with no PUK-blocked claim. Keep
         # the live PUK available to verify validation precedes protection.
         with Card(self.reader) as card:
@@ -351,6 +390,11 @@ class Suite:
                     ['piv', 'keys', 'generate', '9d', public_file, '-a', 'ecc-p256'],
                     [('Enter PIN (to unlock the stored management key): ', DEFAULT_ADMIN_PIN)])
         self.reset('piv')
+        if not self.early_build:
+            self.run('PIV reset retains F9 public key', 'piv', 'keys', 'export', 'f9', public_file)
+            assert serialization.load_pem_public_key(public_file.read_bytes()).public_numbers() == signer.public_key().public_numbers()
+            self.run('PIV reset retains F9 certificate', 'piv', 'certificates', 'export', 'f9', cert_file)
+            assert x509.load_pem_x509_certificate(cert_file.read_bytes()) == issuer
 
     def piv_4_algorithms(self, management, pin):
         public_file = self.work / 'piv-4-public.pem'
@@ -400,6 +444,96 @@ class Suite:
         self.run('PIV ML-KEM-1024 decapsulate', 'piv', 'decapsulate', '9d', peer_file, shared_file, *pin)
         assert shared_file.read_bytes() == shared
         self.run('PIV key management slot cleanup', 'piv', 'keys', 'delete', '9d', *management)
+
+    def ssh(self, openssh):
+        from ssh_agent import login, certificate_login
+
+        # Only entered through main's disposable virtual-card gates. The
+        # standalone login helper never provisions keys or supplies a PIN.
+        self.reset('piv')
+        for slot, algorithm in [('82', 'ed25519'), ('83', 'ml-dsa44'),
+                                ('84', 'ecc-p384'), ('85', 'ml-dsa87')]:
+            self.run(f'SSH provision {algorithm}', 'piv', 'keys', 'generate',
+                     slot, self.work / f'{slot}.pem', '-a', algorithm,
+                     '--pin-policy', 'once', '--touch-policy', 'never',
+                     '--management-key', DEFAULT_MANAGEMENT_KEY)
+        cache = self.work / 'agent.json'
+        self.run('SSH enroll both pairs', 'agent', 'cache', '-o', cache,
+                 '--identity', '82+83', '--identity', '85+84')
+        helper = self.work / 'askpass'
+        helper.write_text(f'#!/bin/sh\necho {DEFAULT_ADMIN_PIN}\n')
+        helper.chmod(0o700)
+        env = dict(os.environ, SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE='force')
+        agent = [self.binary, 'agent', 'run', '--cache', cache, '--', openssh / 'ssh-add']
+        # Make PC/SC unreachable for the child. Listing must only read the cache.
+        offline = dict(env, PCSCLITE_CSOCK_NAME=str(self.work / 'absent-pcsc.sock'))
+        lines = subprocess.check_output([*agent, '-L'], text=True, env=offline, timeout=15).splitlines()
+        algorithms = ['ssh-mldsa44-ed25519', 'ssh-mldsa87-p384']
+        assert [line.split()[0] for line in lines] == algorithms
+        self.cases.append('SSH list both cached pairs without PC/SC')
+        if os.environ.get('CANOKEY_USBIP') or shutil.which('systemd-socket-activate'):
+            self.ssh_activation(openssh, cache, lines)
+        for algorithm in algorithms:
+            login(self.binary, openssh, cache, algorithm, env=env, challenge=True)
+            self.cases.append(f'OpenSSH challenge and login {algorithm}')
+
+        for identity, algorithm in zip(['82+83', '84+85'], algorithms):
+            certificate_login(self.binary, openssh, cache, identity, algorithm + '-cert', env,
+                              forwarding=identity == '82+83')
+            self.cases.append(f'OpenSSH certificate and destination checks {algorithm}')
+        single = self.work / 'single.json'
+        self.run('SSH enroll Ed25519', 'agent', 'cache', '-o', single, '--identity', '82')
+        for action in ['add', 'remove']:
+            subprocess.run([self.binary, 'agent', action, '--cache', single, '--identity', '84+85'],
+                           env=env, check=True, timeout=15)
+            listing = subprocess.check_output([self.binary, 'agent', 'list', '--cache', single],
+                                              env=offline, text=True, timeout=15)
+            assert ('ssh-mldsa87-p384' in listing) == (action == 'add')
+        self.cases.append('SSH add and remove pair without changing the card')
+        certificate_login(self.binary, openssh, single, '82', 'ssh-ed25519-cert-v01@openssh.com', env)
+        self.cases.append('OpenSSH Ed25519 certificate and destination checks')
+
+        # Changing one component invalidates the entire enrolled pair. The
+        # agent must detect the change before sending even a single VERIFY.
+        self.run('SSH rotate Ed25519 component', 'piv', 'keys', 'generate', '82',
+                 self.work / 'rotated.pem', '-a', 'ed25519', '--pin-policy', 'once',
+                 '--touch-policy', 'never', '--management-key', DEFAULT_MANAGEMENT_KEY,
+                 input=b'yes\n')
+        old = self.work / 'old.pub'
+        old.write_text(lines[0] + '\n')
+        helper.write_text('#!/bin/sh\necho 111111\n')
+        stale = subprocess.run([*agent, '-T', old], env=env, capture_output=True, text=True, timeout=15)
+        assert stale.returncode != 0 and 'public keys or policies changed' in stale.stderr, stale.stderr
+        info = self.run('SSH check PIN counter after key rotation', 'piv', 'info')
+        assert any('PIN tries remaining' in line and '3/3' in line for line in info.splitlines())
+        self.cases.append('SSH reject stale pair before VERIFY')
+        subprocess.run([self.binary, 'agent', 'update', '--cache', cache, '--identity', '82+83'],
+                       env=env, check=True, timeout=15)
+        refreshed = subprocess.check_output([*agent, '-L'], text=True, env=offline, timeout=15).splitlines()
+        assert refreshed[0].split()[1] != lines[0].split()[1] and refreshed[1:] == lines[1:]
+        self.cases.append('SSH refresh only the rotated identity')
+        self.reset('piv')
+
+    def ssh_activation(self, openssh, cache, lines):
+        # Check fd passing and worker lifetime without installing user units.
+        sock = self.work / 'agent.sock'
+        cmd = ['systemd-socket-activate', '-l', str(sock), self.binary, 'agent', 'serve',
+               '--activated', '--cache', str(cache), '--idle-timeout', '1']
+        with subprocess.Popen(cmd) as worker:
+            try:
+                deadline = time.monotonic() + 5
+                while not sock.is_socket():
+                    assert worker.poll() is None and time.monotonic() < deadline, 'activation failed'
+                    time.sleep(0.05)
+                listing = subprocess.check_output([openssh / 'ssh-add', '-L'], text=True, timeout=10,
+                                                  env=dict(os.environ, SSH_AUTH_SOCK=str(sock)))
+                assert listing.splitlines() == lines
+                assert worker.wait(timeout=5) == 0, 'agent failed to exit while idle'
+                assert sock.is_socket(), 'worker removed manager-owned socket'
+                self.cases.append('SSH systemd activation and idle exit')
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
 
     def openpgp(self):
         self.reset('openpgp')
@@ -623,14 +757,21 @@ class Suite:
                     [('Admin PIN: ', DEFAULT_ADMIN_PIN)])
         updated = self.prompt('SM2 configuration readback', ['config', 'sm2'], [('Admin PIN: ', DEFAULT_ADMIN_PIN)])
         assert '9' in updated and '-54' in updated
-        assert '9' in original and '-54' in original, 'fresh virtual firmware SM2 defaults changed'
+        defaults = ('9', '-54') if self.early_build else ('-65537', '-65537')
+        assert tuple(line.split()[-1] for line in original.splitlines() if line.startswith('SM2 ')) == defaults
+        if not self.early_build:
+            self.prompt('SM2 defaults restore', ['config', 'sm2', 'set', '--curve-id', defaults[0],
+                        '--algorithm-id', defaults[1]], [('Admin PIN: ', DEFAULT_ADMIN_PIN)])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--suite', choices=['configuration', 'oath', 'piv', 'openpgp', 'fido', 'all'], default='all')
+    parser.add_argument('--openssh', type=Path, help='also exercise both composite logins with a private 10.7 build')
+    parser.add_argument('--suite', choices=['configuration', 'oath', 'piv', 'openpgp', 'fido', 'ssh', 'all'], default='all')
     args = parser.parse_args()
+    if args.suite == 'ssh' and not args.openssh:
+        parser.error('--suite ssh requires --openssh DIR')
     if not (os.environ.get('CANOKEY_USBIP') or os.environ.get('CANOKEY_TEST_PRIVATE_IFD') == '1') or os.environ.get('CKMAN_DESTRUCTIVE') != '1':
         parser.error('requires CANOKEY_USBIP or CANOKEY_TEST_PRIVATE_IFD=1, plus CKMAN_DESTRUCTIVE=1; use a dedicated virtual key')
     if os.environ.get('CANOKEY_FIRMWARE_VERSION') != '4.0.0':
@@ -646,6 +787,8 @@ def main():
             for name in ['configuration', 'oath', 'piv', 'openpgp', 'fido']:
                 if args.suite in ['all', name]:
                     getattr(suite, name)()
+            if args.openssh and args.suite in ['ssh', 'all']:
+                suite.ssh(args.openssh)
             report['passed'] = True
         except Exception as error:
             report['error'] = str(error)
