@@ -15,8 +15,11 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let command = Cli::command();
-    match generate(&command, &output, command.get_name().to_string()) {
+    let commands = [Cli::command(), ckman::commands::piv::age::Plugin::command()];
+    let result = commands.iter().try_fold(0, |total, command| {
+        generate(command, &output, command.get_name().to_string()).map(|count| total + count)
+    });
+    match result {
         Ok(count) => {
             eprintln!("wrote {count} man page(s) to {output}");
             std::process::ExitCode::SUCCESS

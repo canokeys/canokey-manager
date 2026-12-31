@@ -35,6 +35,14 @@ hostnames and a host key fingerprint.
 If you configure an `SSH_ASKPASS` program, it handles the prompt and your
 answer, which may include the PIV PIN. Only use a trusted helper.
 
+The local `age-plugin-canokey` helper exchanges encrypted file keys, file
+keys and any requested PIV PIN with the age client over standard input and
+output. Use a trusted client. The exported identity file records the device
+serial number, PIV slots and public keys. Share only the public recipient.
+Classic P-256 files contain a short public key fingerprint. Hybrid P-256
+files include a tag that lets anyone with the recipient check whether a
+file was likely encrypted to it.
+
 Command output can include account names, codes, and device identifiers.
 `ckman --diagnose` prints a local report that can include reader names and
 device serial numbers. If you share output, reports, or logs in a support

@@ -1,3 +1,4 @@
+pub mod age;
 mod overwrite;
 
 use super::output::SecretOutput;

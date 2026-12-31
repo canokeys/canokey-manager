@@ -1,0 +1,34 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH age-plugin-canokey 1  ckman 
+.SH NAME
+age\-plugin\-canokey \- Export an age identity or recipient for CanoKey PIV keys
+.SH SYNOPSIS
+\fBage\-plugin\-canokey\fR [\fB\-s\fR|\fB\-\-slot\fR] [\fB\-\-mlkem\-slot\fR] [\fB\-d\fR|\fB\-\-device\fR] [\fB\-r\fR|\fB\-\-recipient\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+.SH DESCRIPTION
+Export an age identity or recipient for CanoKey PIV keys.
+.PP
+Use an existing X25519 or P\-256 key. Pair it with an ML\-KEM\-768 key for a native post\-quantum age recipient.
+.PP
+For NFC, set CKMAN_AGE_NFC_READER to the reader name or a unique substring in the environment of both this command and age.
+.SH OPTIONS
+.TP
+\fB\-s\fR, \fB\-\-slot\fR \fI<SLOT>\fR [default: 9d]
+PIV slot (9a, 9c, 9d, 9e or 82\-95)
+.TP
+\fB\-\-mlkem\-slot\fR \fI<SLOT>\fR
+Pair with an ML\-KEM\-768 key in a separate slot on this CanoKey
+.TP
+\fB\-d\fR, \fB\-\-device\fR \fI<SERIAL>\fR
+CanoKey serial number from ckman list
+.TP
+\fB\-r\fR, \fB\-\-recipient\fR
+Print only the public age recipient
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH VERSION
+v0.3.0

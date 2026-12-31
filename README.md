@@ -105,6 +105,47 @@ Use `--certificate` for OpenSSH user certificates and `--destination`
 to limit logins by host key, account and forwarding path.
 [Set up an SSH agent and select it per host](docs/ssh-agent.md)
 
+## Encrypt files with age
+
+Install [age](https://age-encryption.org/) and put it and
+`age-plugin-canokey` (included in the `ckman` Cargo package) on `PATH`.
+Choose PIV slots with readable public keys. For NFC, set
+`export CKMAN_AGE_NFC_READER=ACR1251` in the shell running the plugin
+and age, using a unique part of your reader's name.
+
+| `--slot` (default `9d`) | `--mlkem-slot` | Recipient | Sender needs |
+| --- | --- | --- | --- |
+| X25519 | ML-KEM-768 | `age1pq1…` | age 1.3+ |
+| P-256 | ML-KEM-768 | `age1tagpq1…` | age 1.3+ |
+| X25519 | omitted | `age1…` | age |
+| P-256 | omitted | `age1canokey1…` | age with the plugin |
+
+For post-quantum encryption, pair two slots on the same CanoKey.
+For example, with X25519 in `9d` and ML-KEM-768 in `83`, run
+
+```sh
+age-plugin-canokey --slot 9d --mlkem-slot 83 > canokey.txt
+age-plugin-canokey --slot 9d --mlkem-slot 83 --recipient > recipient.txt
+age -R recipient.txt -o notes.age notes.txt
+age -d -i canokey.txt -o restored.txt notes.age
+```
+
+Use `--device SERIAL` when exporting from a specific CanoKey. Share only
+`recipient.txt`. Senders can encrypt offline, as can the plugin with
+`age -e -i canokey.txt`. The identity records the serial, slots and public
+keys. The plugin checks them before requesting a PIN. Private keys stay
+on the card. For recovery, add a second independent recipient when
+encrypting. All recipients of a post-quantum file must support it.
+
+If you need new keys, first check for unused slots with `ckman piv info`.
+For NFC, pass `--reader ACR1251 --medium nfc` to `ckman` with your reader name.
+Run these commands only once, before exporting the identity.
+
+```sh
+ckman piv keys generate 9d x25519.pem --algorithm x25519
+ckman piv keys generate 83 mlkem768.pem --algorithm ml-kem768
+```
+
 ## PIV keys and certificates
 
 ```sh

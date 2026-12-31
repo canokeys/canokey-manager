@@ -1,5 +1,11 @@
 # What's new
 
+## Unreleased
+
+- Encrypt and decrypt files with [age](README.md#encrypt-files-with-age)
+  using `age-plugin-canokey`. Pair X25519 or P-256 with ML-KEM-768 in a
+  second PIV slot for native post-quantum age recipients.
+
 ## 0.3.0
 
 - Use CanoKey PIV keys and user certificates with [OpenSSH](docs/ssh-agent.md)
