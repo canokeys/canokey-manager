@@ -28,9 +28,8 @@ PIV_PUK="87654321"
 PIV_MANAGEMENT_KEY="111111111111111122222222222222223333333333333333"
 
 section "ckman piv reset"
-capture_without_secrets \
-  "Reset complete." \
-  "${CKMAN[@]}" piv reset --force --admin-pin "123456"
+# Keep default credentials out of the log. The next steps verify them on the card.
+"${CKMAN[@]}" piv reset --force --admin-pin "123456" >/dev/null
 
 section "ckman piv access change-pin / change-puk"
 "${CKMAN[@]}" piv access change-pin --pin "$PIV_DEFAULT_PIN" --new-pin "$PIV_PIN"
@@ -246,5 +245,5 @@ run_versioned_feature \
   3 3
 
 section "cleanup: restore factory credentials"
-"${CKMAN[@]}" piv reset --force --admin-pin "123456"
+"${CKMAN[@]}" piv reset --force --admin-pin "123456" >/dev/null
 echo "PIV lifecycle passed."

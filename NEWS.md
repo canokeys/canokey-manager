@@ -1,10 +1,10 @@
 # What's new
 
-## Unreleased
+## 0.3.0
 
 - Use CanoKey PIV keys and user certificates with [OpenSSH](docs/ssh-agent.md)
-  on macOS and Linux. Firmware 4.0.x supports ML-DSA-44 with Ed25519 and
-  ML-DSA-87 with P-384 alongside traditional SSH identities.
+  on macOS and Linux. Firmware 4.0.x supports ML-DSA-44 with Ed25519
+  (OpenSSH 10.6+) and ML-DSA-87 with P-384 (OpenSSH 10.7+).
 - Run `ckman agent install` for socket activation and offline key listing.
   The agent waits for the card when signing. macOS provides a native PIN
   prompt and a cancellable card wait.
