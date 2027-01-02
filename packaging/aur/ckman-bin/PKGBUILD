@@ -4,9 +4,9 @@
 #   git clone ssh://aur@aur.archlinux.org/ckman-bin.git aur-ckman-bin
 #   cp PKGBUILD aur-ckman-bin/
 #   cd aur-ckman-bin && makepkg --printsrcinfo > .SRCINFO
-#   git add PKGBUILD .SRCINFO && git commit -m "ckman-bin 0.3.0" && git push
+#   git add PKGBUILD .SRCINFO && git commit -m "ckman-bin 0.3.1" && git push
 pkgname=ckman-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="CanoKey management CLI (device config, OATH, PIV, OpenPGP, FIDO2)"
 arch=('x86_64' 'aarch64')
@@ -17,11 +17,12 @@ provides=('ckman')
 conflicts=('ckman')
 source_x86_64=("${url}/releases/download/v${pkgver}/ckman-x86_64-unknown-linux-gnu.tar.xz")
 source_aarch64=("${url}/releases/download/v${pkgver}/ckman-aarch64-unknown-linux-gnu.tar.xz")
-sha256sums_x86_64=('5bfb2959afd9c6ee7312f5ae3109fa46193f92087cd59d395bd1b2bd35ba83cb')
-sha256sums_aarch64=('b330907d849a8eea6b95704359845de7c97d51bffa578f5e7b1db00db63622ff')
+sha256sums_x86_64=('8a7d060d39ef55af42a5b3a5128e812b8cbb9f9bae85659c3e2ea75886eb6e54')
+sha256sums_aarch64=('d4b72db5cd8fbf494641e74e328961f01647195b6b6912d7e20760af60a1757c')
 
 package() {
     cd "${srcdir}/ckman-${CARCH}-unknown-linux-gnu"
     install -Dm755 ckman "${pkgdir}/usr/bin/ckman"
+    install -Dm755 age-plugin-canokey "${pkgdir}/usr/bin/age-plugin-canokey"
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
