@@ -2,6 +2,8 @@ use super::*;
 use base64ct::{Base64Unpadded as Base64, Encoding};
 use canokey::compatibility::{AlgorithmConfig, DeviceObservations, PivApplicationVersion};
 
+const X25519_PUBLIC: &str = "h1WFQru//w+TkC/6hDS0QjXaqDDM/7GmtTALPNpwHQU";
+
 fn decode(text: &str) -> Vec<u8> {
     Base64::decode_vec(text).unwrap()
 }
@@ -15,25 +17,94 @@ fn identity(slot: Slot, public: &str) -> Identity {
     }
 }
 
-#[test]
-fn native_age_x25519_with_piv_pin_3_1_0() {
-    // Native stanza from Go age 1.4.0. Shared secret and file key checked
-    // independently with OpenSSL via Python cryptography (scalar 2a || 00*31).
-    let identity = identity(
-        Slot::KeyManagement,
-        "h1WFQru//w+TkC/6hDS0QjXaqDDM/7GmtTALPNpwHQU",
-    );
-    let stanza = Stanza {
-        tag: "X25519".into(),
-        args: vec!["8soJWee9Ime056HjRLliBRQdEpvS0L0QxOdu1i5tmF4".into()],
-        body: decode("4atXNA8iYyMc4T3rtBcRYPVHxr5s54B/DNUtTKHIUbc"),
-    };
+fn profile_3_1_0() -> DeviceProfile {
     let mut obs = DeviceObservations::new(b"3.1.0".to_vec());
     obs.piv_version = Some(PivApplicationVersion([5, 7, 0]));
     obs.algorithm_config = Some(
         AlgorithmConfig::parse(&[1, 0xe0, 5, 0x16, 0xe1, 0x53, 0x54, 0x55, 0x56, 0x57]).unwrap(),
     );
-    let profile = DeviceProfile::from_observations(obs).unwrap();
+    obs.serial = Some(16909060u32.to_be_bytes().to_vec());
+    DeviceProfile::from_observations(obs).unwrap()
+}
+
+#[test]
+fn slot_errors_identify_the_failed_metadata_query() {
+    let profile = profile_3_1_0();
+    let select = &[0, 0xa4, 4, 0, 5, 0xa0, 0, 0, 3, 8][..];
+    let get_curve = &[0, 0xf7, 0, 0x9d, 0][..];
+    let get_kem = &[0, 0xf7, 0, 0x83, 0][..];
+    let ok = &[0x90, 0][..];
+    let missing = &[0x6a, 0x88][..];
+    let run = |script: &[(&[u8], &[u8])], kem, expected: Option<&Recipient>| {
+        let mut commands = script.iter();
+        let result = read_recipient(
+            &profile,
+            &mut |cmd| {
+                let (expected, reply) = commands.next().expect("unexpected APDU");
+                assert_eq!(cmd, *expected);
+                Ok(reply.to_vec())
+            },
+            Slot::KeyManagement,
+            kem,
+            expected,
+        );
+        assert!(commands.next().is_none());
+        result.err().expect("metadata failure").to_string()
+    };
+    let error = run(&[(select, ok), (get_curve, missing)], None, None);
+    assert!(error.contains("no private key in PIV slot 9d on CanoKey 16909060"));
+    assert!(error.contains("ckman --device 16909060 piv info"));
+    assert!(error.contains("--slot"));
+
+    let mut key = vec![1, 1, 0xe1, 4, 34, 0x86, 32];
+    key.extend(decode(X25519_PUBLIC));
+    key.extend(ok);
+    let kem = Some(parse_slot("83").unwrap());
+    let error = run(
+        &[
+            (select, ok),
+            (get_curve, &key),
+            (select, ok),
+            (get_kem, missing),
+        ],
+        kem,
+        None,
+    );
+    assert!(error.contains("PIV slot 83"));
+    assert!(error.contains("--mlkem-slot"));
+
+    // Decryption should ask for the original key after a rotation.
+    let original = Recipient::parse("canokey", &[9; 32]).unwrap();
+    let error = run(&[(select, ok), (get_curve, &key)], None, Some(&original));
+    assert!(error.contains("PIV slot 9d") && error.contains("original key"));
+    assert!(!error.contains("--slot"));
+
+    // A SELECT failure cannot establish that a slot is empty.
+    let error = run(&[(select, missing)], None, None);
+    assert!(error.contains("cannot read key metadata"));
+    assert!(!error.contains("no private key"));
+}
+
+#[test]
+fn export_preserves_an_existing_identity() {
+    let dir = crate::commands::output::tests::TestDirectory::new();
+    let path = dir.0.join("identity.txt");
+    write_new(&path, b"original identity").unwrap();
+    assert!(write_new(&path, b"replacement").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"original identity");
+}
+
+#[test]
+fn native_age_x25519_with_piv_pin_3_1_0() {
+    // Native stanza from Go age 1.4.0. Shared secret and file key checked
+    // independently with OpenSSL via Python cryptography (scalar 2a || 00*31).
+    let identity = identity(Slot::KeyManagement, X25519_PUBLIC);
+    let stanza = Stanza {
+        tag: "X25519".into(),
+        args: vec!["8soJWee9Ime056HjRLliBRQdEpvS0L0QxOdu1i5tmF4".into()],
+        body: decode("4atXNA8iYyMc4T3rtBcRYPVHxr5s54B/DNUtTKHIUbc"),
+    };
+    let profile = profile_3_1_0();
 
     let mut command = vec![0, 0x87, 0xe1, 0x9d, 38, 0x7c, 36, 0x82, 0, 0x85, 32];
     command.extend(decode(&stanza.args[0]));
@@ -166,7 +237,10 @@ fn go_age_hybrid_stanzas_require_both_slots() {
             serial: 16909060,
             slot: Slot::KeyManagement,
             mlkem_slot: Some(kem_slot),
-            recipient: Recipient::from_card(&public, Some(&kem)).unwrap(),
+            recipient: Recipient::from_curve(&public)
+                .unwrap()
+                .with_mlkem(&kem)
+                .unwrap(),
         };
         let fixture = fixture.replace("\r\n", "\n");
         let stanza: Stanza = age_stanza(fixture.as_bytes()).unwrap().1.into();

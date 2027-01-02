@@ -704,18 +704,10 @@ pub fn run(selection: super::Selection<'_>, command: &PivCommand) -> CliResult<(
 
 /// The slot key's algorithm from its metadata record.
 fn slot_algorithm(session: &mut PivSession, slot: Slot) -> CliResult<Algorithm> {
-    let metadata = session.run(|profile, exchange| {
-        piv::metadata(
-            profile,
-            MetadataReference::Key(slot),
-            canokey::piv::Access::None,
-            exchange,
-        )
-    })?;
-    let id = metadata
-        .fields()
+    let fields = session.key_fields(slot.into())?;
+    let id = fields
         .algorithm_id
-        .ok_or("no key in this slot")?;
+        .ok_or_else(|| format!("no key algorithm reported for PIV slot {}", slot_name(slot)))?;
     session
         .profile()
         .algorithm_from_wire_id(id)
@@ -1032,6 +1024,67 @@ fn into_metadata_fields(metadata: Metadata) -> canokey::piv::MetadataFields {
     }
 }
 
+fn key_location(profile: &DeviceProfile, reference: KeyReference) -> String {
+    let slot = reference.name();
+    match super::profile_serial(profile) {
+        Some(serial) => format!("PIV slot {slot} on CanoKey {serial}"),
+        None => format!("PIV slot {slot}"),
+    }
+}
+
+// A failed SELECT or unsupported metadata query cannot establish absence.
+// Preserve typed errors so overwrite checks can still handle legacy firmware.
+fn query_key_fields(
+    profile: &DeviceProfile,
+    reference: KeyReference,
+    exchange: &mut Exchange<'_, io::Error>,
+) -> Result<Option<canokey::piv::MetadataFields>, PivError<io::Error>> {
+    let result = match reference {
+        KeyReference::Key(slot) => piv::metadata(
+            profile,
+            MetadataReference::Key(slot),
+            piv::Access::None,
+            exchange,
+        )
+        .map(into_metadata_fields),
+        KeyReference::Attestation => piv::attestation_metadata(profile, exchange),
+    };
+    match result {
+        Ok(fields)
+            if fields.origin == Some(piv::KnownOrUnknown::Known(piv::KeyOrigin::NotPresent))
+                && fields.public_key.is_none() =>
+        {
+            Ok(None)
+        }
+        Ok(fields) => Ok(Some(fields)),
+        Err(PivError::Drive(DriveError::Protocol(e)))
+            if e.phase == canokey::Phase::Command && e.kind == ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_key_fields(
+    profile: &DeviceProfile,
+    reference: KeyReference,
+    exchange: &mut Exchange<'_, io::Error>,
+) -> CliResult<Option<canokey::piv::MetadataFields>> {
+    query_key_fields(profile, reference, exchange).map_err(|error| {
+        format!(
+            "cannot read key metadata for {}: {}",
+            key_location(profile, reference),
+            describe_piv(&error)
+        )
+        .into()
+    })
+}
+
+fn missing_key(profile: &DeviceProfile, reference: KeyReference) -> String {
+    format!("no private key in {}", key_location(profile, reference))
+}
+
 fn validate_key_provisioning(reference: KeyReference, algorithm: Algorithm) -> CliResult<()> {
     if reference == KeyReference::Attestation
         && !matches!(algorithm, Algorithm::EccP256 | Algorithm::EccP384)
@@ -1195,7 +1248,8 @@ fn describe_piv_drive(error: &DriveError<io::Error>) -> String {
             },
             ErrorKind::NotFound => "not found on the device".to_string(),
             ErrorKind::CapabilityUnknown => {
-                "unrecognized firmware; refusing to attempt the operation".to_string()
+                "cannot determine whether this CanoKey supports the requested PIV operation"
+                    .to_string()
             }
             ErrorKind::UnsupportedFeature => {
                 "this firmware does not support the operation".to_string()
@@ -1269,6 +1323,13 @@ impl PivSession {
         let pcsc = Pcsc::establish()?;
         let target = single_target(&pcsc, selection)?;
         Ok(Self { target })
+    }
+
+    fn key_fields(&mut self, reference: KeyReference) -> CliResult<canokey::piv::MetadataFields> {
+        read_key_fields(&self.target.profile, reference, &mut |command| {
+            self.target.connection.exchange(command)
+        })?
+        .ok_or_else(|| missing_key(self.profile(), reference).into())
     }
 
     fn confirm_key_replacement(&mut self, slot: KeyReference) -> CliResult<()> {
@@ -1806,8 +1867,11 @@ fn slot_key_type(profile: &DeviceProfile, metadata: Option<&Metadata>) -> &'stat
 }
 
 fn session_algorithm_name(profile: &DeviceProfile, id: u8) -> Option<&'static str> {
-    let algorithm = profile.algorithm_from_wire_id(id)?;
-    Some(match algorithm {
+    profile.algorithm_from_wire_id(id).map(algorithm_name)
+}
+
+fn algorithm_name(algorithm: Algorithm) -> &'static str {
+    match algorithm {
         Algorithm::Rsa1024 => "RSA1024",
         Algorithm::Rsa2048 => "RSA2048",
         Algorithm::Rsa3072 => "RSA3072",
@@ -1827,7 +1891,7 @@ fn session_algorithm_name(profile: &DeviceProfile, id: u8) -> Option<&'static st
         Algorithm::MlKem512 => "ML-KEM-512",
         Algorithm::MlKem768 => "ML-KEM-768",
         Algorithm::MlKem1024 => "ML-KEM-1024",
-    })
+    }
 }
 
 fn reset(selection: super::Selection<'_>, force: bool, admin_pin: Option<&str>) -> CliResult<()> {
@@ -2304,24 +2368,7 @@ fn keys(selection: super::Selection<'_>, command: &KeysCommand) -> CliResult<()>
         }
         KeysCommand::Info { slot } => {
             let mut session = PivSession::connect(selection)?;
-            let fields = match slot {
-                KeyReference::Key(slot) => session
-                    .run(|profile, exchange| {
-                        piv::metadata(
-                            profile,
-                            MetadataReference::Key(*slot),
-                            canokey::piv::Access::None,
-                            exchange,
-                        )
-                    })
-                    .map(|metadata| match metadata {
-                        Metadata::Key { fields, .. }
-                        | Metadata::Pin(fields)
-                        | Metadata::Puk(fields)
-                        | Metadata::Management(fields) => fields,
-                    })?,
-                KeyReference::Attestation => session.run(piv::attestation_metadata)?,
-            };
+            let fields = session.key_fields(*slot)?;
             if let Some(id) = fields.algorithm_id {
                 let name = session_algorithm_name(session.profile(), id).unwrap_or("unknown");
                 println!("Algorithm:    {name} (wire id 0x{id:02x})");
@@ -2355,20 +2402,13 @@ fn keys(selection: super::Selection<'_>, command: &KeysCommand) -> CliResult<()>
                 return Err("--verify is only supported for ordinary PIV key slots".into());
             }
             let mut session = PivSession::connect(selection)?;
-            let fields = session.run(|profile, exchange| match slot {
-                KeyReference::Key(slot) => piv::metadata(
-                    profile,
-                    MetadataReference::Key(*slot),
-                    canokey::piv::Access::None,
-                    exchange,
+            let fields = session.key_fields(*slot)?;
+            let public = fields.public_key.ok_or_else(|| {
+                format!(
+                    "cannot read the public key from {}",
+                    key_location(session.profile(), *slot)
                 )
-                .map(into_metadata_fields),
-                KeyReference::Attestation => piv::attestation_metadata(profile, exchange),
             })?;
-            let public = fields
-                .public_key
-                .clone()
-                .ok_or("no public key metadata for this slot")?;
             let der = public
                 .to_spki_der()
                 .map_err(|error| format!("cannot encode the public key: {error}"))?;

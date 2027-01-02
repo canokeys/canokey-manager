@@ -33,8 +33,10 @@ ckman --help
 ```
 
 Use `--device SERIAL` with the decimal serial printed by `ckman list`, or
-`--reader NAME` to select a PC/SC reader. Put either option before the
-subcommand. Specify the card link with `--medium usb` for a direct connection
+`--reader NAME` to select a PC/SC reader. Reader matching ignores case
+and prefers a full name over a substring. Run `ckman --diagnose` to see
+reader names. Put either option before the subcommand.
+Specify the card link with `--medium usb` for a direct connection
 or `--medium nfc` for a contactless reader, even when that reader plugs into
 USB. For example, `ckman --reader "ACR" --medium nfc fido info` selects
 the standard NFC applet without searching for a USB HID key. Without an
@@ -107,44 +109,77 @@ to limit logins by host key, account and forwarding path.
 
 ## Encrypt files with age
 
-Install [age](https://age-encryption.org/) and put it and
-`age-plugin-canokey` (included in the `ckman` Cargo package) on `PATH`.
-Choose PIV slots with readable public keys. For NFC, set
-`export CKMAN_AGE_NFC_READER=ACR1251` in the shell running the plugin
-and age, using a unique part of your reader's name.
+Install [age](https://age-encryption.org/) and put `age-plugin-canokey`
+on `PATH` so age can find it. The plugin ships with ckman 0.3.1 and later.
+Check your installation with `age-plugin-canokey --version`.
 
-| `--slot` (default `9d`) | `--mlkem-slot` | Recipient | Sender needs |
-| --- | --- | --- | --- |
-| X25519 | ML-KEM-768 | `age1pq1…` | age 1.3+ |
-| P-256 | ML-KEM-768 | `age1tagpq1…` | age 1.3+ |
-| X25519 | omitted | `age1…` | age |
-| P-256 | omitted | `age1canokey1…` | age with the plugin |
+### Choose existing PIV keys
 
-For post-quantum encryption, pair two slots on the same CanoKey.
-For example, with X25519 in `9d` and ML-KEM-768 in `83`, run
+Run `ckman piv info` and look for X25519 or ECCP256 (P-256). The plugin
+reads slot `9d` by default and never generates keys. Use `--slot` to select
+another slot. For a specific CanoKey, pass `--device SERIAL` to both
+`ckman` and `age-plugin-canokey`.
+
+For NFC, choose a reader from `ckman --diagnose`. Set the environment
+variable for export and decryption. Pass the reader and medium to `ckman`
+instead of `--device`, including when generating keys.
 
 ```sh
-age-plugin-canokey --slot 9d --mlkem-slot 83 > canokey.txt
-age-plugin-canokey --slot 9d --mlkem-slot 83 --recipient > recipient.txt
-age -R recipient.txt -o notes.age notes.txt
-age -d -i canokey.txt -o restored.txt notes.age
+export CKMAN_AGE_NFC_READER="ACS ACR1251 PICC Reader"
+ckman --reader "$CKMAN_AGE_NFC_READER" --medium nfc piv info
 ```
 
-Use `--device SERIAL` when exporting from a specific CanoKey. Share only
-`recipient.txt`. Senders can encrypt offline, as can the plugin with
-`age -e -i canokey.txt`. The identity records the serial, slots and public
-keys. The plugin checks them before requesting a PIN. Private keys stay
-on the card. For recovery, add a second independent recipient when
-encrypting. All recipients of a post-quantum file must support it.
+| Primary key (`--slot`) | Second key (`--mlkem-slot`) | Recipient | Sender needs |
+| --- | --- | --- | --- |
+| X25519 | none | Standard age X25519 | age |
+| P-256 | none | `age1canokey1…` | age with the plugin |
+| X25519 | ML-KEM-768 | `age1pq1…` | age 1.3+ |
+| P-256 | ML-KEM-768 | `age1tagpq1…` | age 1.3+ |
 
-If you need new keys, first check for unused slots with `ckman piv info`.
-For NFC, pass `--reader ACR1251 --medium nfc` to `ckman` with your reader name.
-Run these commands only once, before exporting the identity.
+For post-quantum protection, choose an ML-KEM-768 key in a second slot on
+the same CanoKey. This requires firmware 3.1.x or 4.0.x with the algorithm
+enabled. Both slots must expose their public keys through PIV metadata.
+
+**Only generate keys if needed.** On supported firmware, `ckman piv info`
+skips ordinary slots with neither a key nor a certificate. Check that the
+slots are unused before running either example. Skip the second command
+for classic encryption.
 
 ```sh
 ckman piv keys generate 9d x25519.pem --algorithm x25519
 ckman piv keys generate 83 mlkem768.pem --algorithm ml-kem768
 ```
+
+### Export and use an identity
+
+With an existing X25519 or P-256 key in `9d`, export a classic identity
+and encrypt offline using the plugin.
+
+```sh
+age-plugin-canokey -o identity.txt
+age -e -i identity.txt -o classic.age notes.txt
+age -d -i identity.txt -o restored-classic.txt classic.age
+```
+
+For a hybrid identity using `9d` and `83`, share only `recipient.txt`.
+Senders can encrypt with age alone, without the card.
+
+```sh
+age-plugin-canokey --slot 9d --mlkem-slot 83 -o hybrid.txt
+age-plugin-canokey --slot 9d --mlkem-slot 83 --recipient -o recipient.txt
+age -R recipient.txt -o notes.age notes.txt
+age -d -i hybrid.txt -o restored.txt notes.age
+```
+
+Use `-o` to create a new file safely. The plugin writes to standard output
+by default, and shell redirection with `>` can truncate an existing file
+even if export fails.
+
+Keep the identity file locally. It records the serial, slots and public
+keys, which the plugin checks before requesting a PIN. Private keys stay
+on the card. Losing or replacing either hybrid key can make old files
+unreadable. For recovery, encrypt to a second independent recipient as
+well. All recipients of a post-quantum file must support it.
 
 ## PIV keys and certificates
 

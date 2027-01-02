@@ -1,10 +1,12 @@
 # What's new
 
-## Unreleased
+## 0.3.1
 
 - Encrypt and decrypt files with [age](README.md#encrypt-files-with-age)
   using `age-plugin-canokey`. Pair X25519 or P-256 with ML-KEM-768 in a
   second PIV slot for native post-quantum age recipients.
+- PIV errors identify the affected slot and CanoKey. Reader selection
+  prefers a full name when it also matches part of another reader's name.
 
 ## 0.3.0
 

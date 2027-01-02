@@ -6,7 +6,8 @@ mod hybrid;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use age_core::{
     format::{FileKey, Stanza},
@@ -17,39 +18,54 @@ use age_plugin::{
     recipient::{self, RecipientPluginV1},
     Callbacks, PluginHandler,
 };
-use canokey::{DeviceProfile, SecretBytes};
-use ckman_core::piv::{
-    self, Access, Algorithm, KnownOrUnknown, MetadataReference, PublicKey, Slot, TouchPolicy,
-};
+use canokey::{DeviceProfile, SecretBytes, Support};
+use ckman_core::piv::{self, Access, Algorithm, KnownOrUnknown, PublicKey, Slot, TouchPolicy};
 use ckman_core::Exchange;
 use clap::Parser;
 
-use super::{checked_pin, describe_piv, needs_pin, parse_slot, CliResult, PivSession};
+use super::{
+    algorithm_name, checked_pin, describe_piv, key_location, missing_key, needs_pin, parse_slot,
+    read_key_fields, CliResult, PivSession,
+};
 use crate::commands::Selection;
 use format::{Identity, Recipient};
 
 #[derive(Parser)]
-#[command(name = "age-plugin-canokey", version)]
-/// Export an age identity or recipient for CanoKey PIV keys.
+#[command(
+    name = "age-plugin-canokey",
+    version,
+    after_long_help = "Examples with existing keys:
+  ckman piv info
+  age-plugin-canokey --slot 9d -o identity.txt
+  age-plugin-canokey --slot 9d --mlkem-slot 83 -o hybrid.txt
+  age-plugin-canokey --slot 9d --mlkem-slot 83 --recipient -o recipient.txt
+  age -R recipient.txt -o notes.age notes.txt
+  age -d -i hybrid.txt -o restored.txt notes.age"
+)]
+/// Export an age identity or public recipient from existing CanoKey PIV keys.
 ///
-/// Use an existing X25519 or P-256 key. Pair it with an ML-KEM-768
-/// key for a native post-quantum age recipient.
+/// Run `ckman piv info` to find keys. The plugin reads slot 9d by default
+/// and never generates keys. Keep the identity for decryption with the
+/// original CanoKey. Share only the recipient.
 ///
-/// For NFC, set CKMAN_AGE_NFC_READER to the reader name or a unique
-/// substring in the environment of both this command and age.
+/// For NFC, set CKMAN_AGE_NFC_READER to the full reader name or a unique
+/// substring before export and decryption. Use `ckman --diagnose` to list readers.
 pub struct Plugin {
-    /// PIV slot (9a, 9c, 9d, 9e or 82-95).
+    /// X25519 or P-256 slot (9a, 9c, 9d, 9e or 82-95).
     #[arg(short, long, value_parser = parse_slot, default_value = "9d")]
     slot: Slot,
-    /// Pair with an ML-KEM-768 key in a separate slot on this CanoKey.
+    /// Add post-quantum protection using a separate ML-KEM-768 slot on the same CanoKey.
     #[arg(long, value_parser = parse_slot, value_name = "SLOT")]
     mlkem_slot: Option<Slot>,
     /// CanoKey serial number from ckman list.
     #[arg(short, long, value_name = "SERIAL")]
     device: Option<u32>,
-    /// Print only the public age recipient.
-    #[arg(short, long)]
+    /// Export the public recipient instead of the identity.
+    #[arg(long, short_alias = 'r')]
     recipient: bool,
+    /// Write to a new file. Defaults to standard output. Existing files are never overwritten.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
     #[arg(long, hide = true, exclusive = true)]
     age_plugin: Option<String>,
 }
@@ -61,16 +77,28 @@ impl Plugin {
             return Ok(());
         }
         if self.mlkem_slot == Some(self.slot) {
-            return Err("--slot and --mlkem-slot must be different".into());
+            return Err(format!(
+                "--slot and --mlkem-slot both select PIV slot {:02x}. Choose two different slots.",
+                self.slot.reference()
+            )
+            .into());
         }
         let mut session = connect_card(self.device)?;
         let serial = session
             .target
             .serial()
             .ok_or("CanoKey serial number unavailable")?;
-        let (recipient, _) = read_recipient(&mut session, self.slot, self.mlkem_slot)?;
+        let target = &mut session.target;
+        let (recipient, _) = read_recipient(
+            &target.profile,
+            &mut |cmd| target.connection.exchange(cmd),
+            self.slot,
+            self.mlkem_slot,
+            None,
+        )?;
+        let mut output = Vec::new();
         if self.recipient {
-            println!("{}", recipient.encode());
+            writeln!(output, "{}", recipient.encode())?;
         } else {
             let identity = Identity {
                 serial,
@@ -78,15 +106,42 @@ impl Plugin {
                 mlkem_slot: self.mlkem_slot,
                 recipient,
             };
-            println!("# CanoKey {serial}, PIV slot {:02x}", self.slot.reference());
+            writeln!(
+                output,
+                "# CanoKey {serial}, PIV slot {:02x}",
+                self.slot.reference()
+            )?;
             if let Some(slot) = self.mlkem_slot {
-                println!("# ML-KEM-768 slot {:02x}", slot.reference());
+                writeln!(output, "# ML-KEM-768 slot {:02x}", slot.reference())?;
             }
-            println!("# recipient: {}", identity.recipient.encode());
-            println!("{}", identity.encode());
+            writeln!(output, "# recipient: {}", identity.recipient.encode())?;
+            writeln!(output, "{}", identity.encode())?;
         }
-        Ok(())
+        match &self.output {
+            None => crate::commands::output::write_stdout(&output),
+            Some(path) => write_new(path, &output),
+        }
     }
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => format!(
+            "{} already exists. Choose a new output file.",
+            path.display()
+        ),
+        _ => format!("cannot create {}: {error}", path.display()),
+    })?;
+    file.write_all(bytes)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(())
 }
 
 // age starts the plugin without user arguments. Keep the choice of NFC
@@ -106,43 +161,82 @@ fn connect_card(device: Option<u32>) -> CliResult<PivSession> {
         reader: Some(&reader),
         medium: canokey::ConnectionMedium::Nfc,
         device: None,
-    })?;
+    })
+    .map_err(|error| format!("CKMAN_AGE_NFC_READER: {error}"))?;
     // Explicit reader selection bypasses the serial filter in single_target.
     if let Some(serial) = device {
-        if session.target.serial() != Some(serial) {
-            return Err(format!("expected CanoKey {serial} in the selected NFC reader").into());
+        let actual = session
+            .target
+            .serial()
+            .ok_or("CanoKey serial number unavailable")?;
+        if actual != serial {
+            return Err(format!(
+                "expected CanoKey {serial} in reader {reader}, found CanoKey {actual}"
+            )
+            .into());
         }
     }
     Ok(session)
 }
 
+fn check_algorithm(profile: &DeviceProfile, slot: Slot, algorithm: Algorithm) -> CliResult<()> {
+    let status = profile.key_algorithm_support(algorithm);
+    let name = algorithm_name(algorithm);
+    let reason = match status.support {
+        Support::Supported => return Ok(()),
+        Support::Unknown => format!("cannot determine whether {name} is available"),
+        Support::Unsupported
+            if status.evidence == canokey::compatibility::Evidence::Observed
+                && profile.algorithm_config().is_some_and(|cfg| !cfg.enabled()) =>
+        {
+            format!("{name} is disabled in the PIV configuration")
+        }
+        Support::Unsupported => format!("{name} is unsupported on this CanoKey"),
+    };
+    Err(format!("{}: {reason}", key_location(profile, slot.into())).into())
+}
+
 fn read_recipient(
-    session: &mut PivSession,
+    profile: &DeviceProfile,
+    exchange: &mut Exchange<'_, io::Error>,
     slot: Slot,
     mlkem_slot: Option<Slot>,
+    expected: Option<&Recipient>,
 ) -> CliResult<(Recipient, Vec<Slot>)> {
+    // During decryption, choosing another key cannot recover the file.
+    let hint = |slot: Slot, error: String| {
+        if expected.is_some() {
+            return format!("{error}. Decryption requires the original key.");
+        }
+        let inspect = if profile.medium() == canokey::ConnectionMedium::Nfc {
+            r#"ckman --reader "$CKMAN_AGE_NFC_READER" --medium nfc piv info"#.to_string()
+        } else if let Some(serial) = crate::commands::profile_serial(profile) {
+            format!("ckman --device {serial} piv info")
+        } else {
+            "ckman piv info".to_string()
+        };
+        let usage = if Some(slot) == mlkem_slot {
+            "Use --mlkem-slot to select an existing ML-KEM-768 key."
+        } else {
+            "Use --slot to select an existing X25519 or P-256 key."
+        };
+        format!("{error}.\nRun `{inspect}` to inspect PIV slots.\n{usage}")
+    };
     let mut touch = Vec::new();
     let mut read_slot = |slot: Slot| -> CliResult<PublicKey> {
-        let metadata = session.run(|profile, exchange| {
-            piv::metadata(
-                profile,
-                MetadataReference::Key(slot),
-                Access::None,
-                exchange,
-            )
+        let fields = read_key_fields(profile, slot.into(), exchange)?
+            .ok_or_else(|| hint(slot, missing_key(profile, slot.into())))?;
+        let public = fields.public_key.ok_or_else(|| {
+            let location = key_location(profile, slot.into());
+            let error = match fields.algorithm_id {
+                Some(id) if profile.algorithm_from_wire_id(id).is_none() => {
+                    format!("{location} reports an unknown key algorithm (ID 0x{id:02x})")
+                }
+                _ => format!("cannot read the public key from {location}"),
+            };
+            hint(slot, error)
         })?;
-        let fields = super::into_metadata_fields(metadata);
-        let public = fields
-            .public_key
-            .ok_or_else(|| format!("no public key metadata in slot {:02x}", slot.reference()))?;
-        if session
-            .profile()
-            .key_algorithm_support(public.algorithm())
-            .require()
-            .is_err()
-        {
-            return Err("key algorithm is disabled or unavailable on this CanoKey".into());
-        }
+        check_algorithm(profile, slot, public.algorithm())?;
         if matches!(
             fields.touch_policy,
             Some(KnownOrUnknown::Known(
@@ -153,9 +247,23 @@ fn read_recipient(
         }
         Ok(public)
     };
-    let curve = read_slot(slot)?;
-    let kem = mlkem_slot.map(read_slot).transpose()?;
-    let recipient = Recipient::from_card(&curve, kem.as_ref())?;
+    let invalid = |slot: Slot, reason: String| {
+        let location = key_location(profile, slot.into());
+        hint(slot, format!("{location}: {reason}"))
+    };
+    let mismatch = |slot: Slot| invalid(slot, "public key does not match the identity".into());
+    let mut recipient = Recipient::from_curve(&read_slot(slot)?).map_err(|e| invalid(slot, e))?;
+    if expected.is_some_and(|key| !key.same_curve_key(&recipient)) {
+        return Err(mismatch(slot).into());
+    }
+    if let Some(kem) = mlkem_slot {
+        recipient = recipient
+            .with_mlkem(&read_slot(kem)?)
+            .map_err(|e| invalid(kem, e))?;
+        if expected.is_some_and(|key| *key != recipient) {
+            return Err(mismatch(kem).into());
+        }
+    }
     Ok((recipient, touch))
 }
 
@@ -279,6 +387,7 @@ impl IdentityPluginV1 for Identities {
                         .message(&format!("Touch CanoKey {} when it blinks", identity.serial))?;
                 }
                 let target = &mut session.target;
+                let location = key_location(&target.profile, input.slot.into());
                 let shared = input.derive(
                     &target.profile,
                     &mut |cmd| target.connection.exchange(cmd),
@@ -293,10 +402,11 @@ impl IdentityPluginV1 for Identities {
                             .map_err(|_| "PIV PIN request cancelled or unavailable".into())
                     },
                 );
-                if let Err(error) = &shared {
-                    *result = Err(error.to_string().into());
-                }
-                shared
+                shared.map_err(|error| {
+                    let message = format!("{location}: {error}");
+                    *result = Err(message.clone().into());
+                    message.into()
+                })
             };
             for (file_index, file) in files.iter().enumerate() {
                 if matches!(results.get(&file_index), Some(Ok(_))) {
@@ -375,10 +485,14 @@ impl Identity {
 
     fn connect(&self) -> CliResult<(PivSession, Vec<Slot>)> {
         let mut session = connect_card(Some(self.serial))?;
-        let (recipient, touch) = read_recipient(&mut session, self.slot, self.mlkem_slot)?;
-        if self.recipient != recipient {
-            return Err(format!("PIV public key changed on CanoKey {}", self.serial).into());
-        }
+        let target = &mut session.target;
+        let (_, touch) = read_recipient(
+            &target.profile,
+            &mut |cmd| target.connection.exchange(cmd),
+            self.slot,
+            self.mlkem_slot,
+            Some(&self.recipient),
+        )?;
         Ok((session, touch))
     }
 }

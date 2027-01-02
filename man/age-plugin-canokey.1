@@ -2,33 +2,44 @@
 .el .ds Aq '
 .TH age-plugin-canokey 1  ckman 
 .SH NAME
-age\-plugin\-canokey \- Export an age identity or recipient for CanoKey PIV keys
+age\-plugin\-canokey \- Export an age identity or public recipient from existing CanoKey PIV keys
 .SH SYNOPSIS
-\fBage\-plugin\-canokey\fR [\fB\-s\fR|\fB\-\-slot\fR] [\fB\-\-mlkem\-slot\fR] [\fB\-d\fR|\fB\-\-device\fR] [\fB\-r\fR|\fB\-\-recipient\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+\fBage\-plugin\-canokey\fR [\fB\-s\fR|\fB\-\-slot\fR] [\fB\-\-mlkem\-slot\fR] [\fB\-d\fR|\fB\-\-device\fR] [\fB\-\-recipient\fR] [\fB\-o\fR|\fB\-\-output\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
 .SH DESCRIPTION
-Export an age identity or recipient for CanoKey PIV keys.
+Export an age identity or public recipient from existing CanoKey PIV keys.
 .PP
-Use an existing X25519 or P\-256 key. Pair it with an ML\-KEM\-768 key for a native post\-quantum age recipient.
+Run `ckman piv info` to find keys. The plugin reads slot 9d by default and never generates keys. Keep the identity for decryption with the original CanoKey. Share only the recipient.
 .PP
-For NFC, set CKMAN_AGE_NFC_READER to the reader name or a unique substring in the environment of both this command and age.
+For NFC, set CKMAN_AGE_NFC_READER to the full reader name or a unique substring before export and decryption. Use `ckman \-\-diagnose` to list readers.
 .SH OPTIONS
 .TP
 \fB\-s\fR, \fB\-\-slot\fR \fI<SLOT>\fR [default: 9d]
-PIV slot (9a, 9c, 9d, 9e or 82\-95)
+X25519 or P\-256 slot (9a, 9c, 9d, 9e or 82\-95)
 .TP
 \fB\-\-mlkem\-slot\fR \fI<SLOT>\fR
-Pair with an ML\-KEM\-768 key in a separate slot on this CanoKey
+Add post\-quantum protection using a separate ML\-KEM\-768 slot on the same CanoKey
 .TP
 \fB\-d\fR, \fB\-\-device\fR \fI<SERIAL>\fR
 CanoKey serial number from ckman list
 .TP
-\fB\-r\fR, \fB\-\-recipient\fR
-Print only the public age recipient
+\fB\-\-recipient\fR
+Export the public recipient instead of the identity
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR
+Write to a new file. Defaults to standard output. Existing files are never overwritten
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version
+.SH EXTRA
+Examples with existing keys:
+  ckman piv info
+  age\-plugin\-canokey \-\-slot 9d \-o identity.txt
+  age\-plugin\-canokey \-\-slot 9d \-\-mlkem\-slot 83 \-o hybrid.txt
+  age\-plugin\-canokey \-\-slot 9d \-\-mlkem\-slot 83 \-\-recipient \-o recipient.txt
+  age \-R recipient.txt \-o notes.age notes.txt
+  age \-d \-i hybrid.txt \-o restored.txt notes.age
 .SH VERSION
-v0.3.0
+v0.3.1

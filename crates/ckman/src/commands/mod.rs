@@ -82,6 +82,21 @@ pub fn reader_matches(reader_name: &str, filter: &str) -> bool {
     reader_name.to_lowercase().contains(&filter.to_lowercase())
 }
 
+// Prefer a full name even when it is a prefix of another reader's name.
+// Resolve names before probing so an empty reader never selects another card.
+fn matching_readers<T>(mut readers: Vec<T>, filter: &str, name: impl Fn(&T) -> &str) -> Vec<T> {
+    let lower = filter.to_lowercase();
+    let exact = readers.iter().any(|r| name(r).to_lowercase() == lower);
+    readers.retain(|r| {
+        if exact {
+            name(r).to_lowercase() == lower
+        } else {
+            reader_matches(name(r), filter)
+        }
+    });
+    readers
+}
+
 /// A probed CanoKey: exclusive connection plus its immutable profile.
 pub struct Target {
     pub connection: PcscConnection,
@@ -90,9 +105,14 @@ pub struct Target {
 
 impl Target {
     pub fn serial(&self) -> Option<u32> {
-        let bytes: [u8; 4] = self.profile.info().serial()?.try_into().ok()?;
-        Some(u32::from_be_bytes(bytes))
+        profile_serial(&self.profile)
     }
+}
+
+fn profile_serial(profile: &DeviceProfile) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        profile.info().serial()?.try_into().ok()?,
+    ))
 }
 
 /// Absence is safe to wait for before signing. Never retry a probe,
@@ -158,13 +178,11 @@ pub fn targets_matching_reader(pcsc: &Pcsc, reader: Option<&str>) -> CliResult<V
 
 fn list_targets(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Vec<Target>> {
     let mut targets = Vec::new();
-    for reader in pcsc.readers()? {
-        if selection
-            .reader
-            .is_some_and(|name| !reader_matches(reader.name(), name))
-        {
-            continue;
-        }
+    let mut readers = pcsc.readers()?;
+    if let Some(name) = selection.reader {
+        readers = matching_readers(readers, name, Reader::name);
+    }
+    for reader in readers {
         // Enumeration reports reachable CanoKeys; an unrelated or unavailable
         // card must not prevent listing the other readers.
         if let Ok(target) = probe_reader(pcsc, &reader, selection) {
@@ -179,11 +197,11 @@ fn list_targets(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Vec<Target>>
 pub fn single_target(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Target> {
     if let Some(name) = selection.reader {
         let reader = only_match(
-            pcsc.readers()?
-                .into_iter()
-                .filter(|reader| reader_matches(reader.name(), name)),
+            matching_readers(pcsc.readers()?, name, Reader::name).into_iter(),
             CardAbsent(format!("no such reader: {name}")),
-            &format!("multiple readers match {name}; use a more specific --reader"),
+            &format!(
+                "multiple readers match {name}. Use the full reader name from `ckman --diagnose`"
+            ),
         )?;
         return selection.bind(probe_reader(pcsc, &reader, selection)?);
     }
@@ -192,7 +210,7 @@ pub fn single_target(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Target>
             Ok(connection) => connection,
             Err(error) if error.is_no_smartcard() => return Ok(None),
             Err(error) => return Err(format!(
-                "cannot determine whether reader {} contains a CanoKey: {error}; select a reader explicitly with --reader",
+                "cannot determine whether reader {} contains a CanoKey: {error}. Check the reader connection or disconnect unused readers.",
                 reader.name()
             ).into()),
         };
@@ -201,7 +219,7 @@ pub fn single_target(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Target>
         }
         let profile = probe(&mut |command| connection.exchange(command)).map_err(|error| {
             format!(
-                "cannot probe CanoKey in reader {}: {}; select a reader explicitly with --reader",
+                "cannot probe CanoKey in reader {}: {}. Check the reader connection or disconnect unused readers.",
                 reader.name(),
                 describe_drive_error(&error)
             )
@@ -217,13 +235,15 @@ pub fn single_target(pcsc: &Pcsc, selection: Selection<'_>) -> CliResult<Target>
                 .into_iter()
                 .filter(|target| target.serial() == Some(serial)),
             CardAbsent(format!("no CanoKey with serial number {serial} found")),
-            &format!("multiple CanoKeys have serial number {serial}; select one with --reader"),
+            &format!(
+                "multiple CanoKeys have serial number {serial}. Connect only the intended CanoKey."
+            ),
         )?);
     }
     match targets.len() {
         0 => Err(CardAbsent("no CanoKey found".into()).into()),
         1 => selection.bind(targets.into_iter().next().unwrap()),
-        _ => Err("multiple CanoKeys found; use --device or --reader to select one".into()),
+        _ => Err("multiple CanoKeys found. Use --device SERIAL to select one.".into()),
     }
 }
 
@@ -546,26 +566,17 @@ mod tests {
 
     #[test]
     fn device_selection_rejects_ambiguous_readers_and_duplicate_serials() {
-        let readers = ["CanoKey A", "CanoKey B"];
-        assert!(only_match(
-            readers
-                .iter()
-                .filter(|name| reader_matches(name, "canokey")),
-            "missing",
-            "ambiguous"
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("ambiguous"));
-        assert_eq!(
-            *only_match(
-                readers.iter().filter(|name| reader_matches(name, "key b")),
+        let readers = vec!["ACS Reader 01", "ACS Reader"];
+        let select = |filter: &str| {
+            only_match(
+                matching_readers(readers.clone(), filter, |s| *s).into_iter(),
                 "missing",
-                "ambiguous"
+                "ambiguous",
             )
-            .unwrap(),
-            "CanoKey B"
-        );
+        };
+        assert_eq!(select("acs reader").unwrap(), "ACS Reader");
+        assert_eq!(select("01").unwrap(), "ACS Reader 01");
+        assert_eq!(select("acs").unwrap_err().to_string(), "ambiguous");
         let serials = [u32::MAX, u32::MAX];
         assert!(only_match(
             serials.into_iter().filter(|serial| *serial == u32::MAX),
@@ -583,7 +594,6 @@ mod tests {
 
     #[test]
     fn reader_matching_is_case_insensitive_substring() {
-        assert!(reader_matches("Canokeys Canokey [CCID] 00 00", "canokey"));
         assert!(reader_matches("Canokeys Canokey [CCID] 00 00", "CANOKEY"));
         assert!(reader_matches("Canokeys Canokey [CCID] 00 00", "ccid] 00"));
         assert!(!reader_matches("Canokeys Canokey [CCID] 00 00", "otherkey"));

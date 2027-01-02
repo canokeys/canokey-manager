@@ -113,7 +113,7 @@ impl Curve {
 }
 
 impl Recipient {
-    pub fn from_card(public: &PublicKey, kem: Option<&PublicKey>) -> Result<Self, &'static str> {
+    pub fn from_curve(public: &PublicKey) -> Result<Self, String> {
         let curve = match public {
             PublicKey::Raw {
                 algorithm: Algorithm::X25519,
@@ -125,17 +125,33 @@ impl Recipient {
             } => Curve::P256(
                 p256::PublicKey::from_sec1_bytes(point).map_err(|_| "invalid P-256 public key")?,
             ),
-            _ => return Err("--slot requires an X25519 or P-256 key"),
+            _ => {
+                return Err(format!(
+                    "expected X25519 or P-256, found {}",
+                    super::algorithm_name(public.algorithm())
+                ))
+            }
         };
-        let mlkem = match kem {
-            None => None,
-            Some(PublicKey::Raw {
-                algorithm: Algorithm::MlKem768,
-                bytes,
-            }) => Some(Self::validated_kem(bytes).ok_or("invalid ML-KEM-768 public key")?),
-            _ => return Err("--mlkem-slot requires an ML-KEM-768 key"),
+        Ok(Self { curve, mlkem: None })
+    }
+
+    pub fn with_mlkem(mut self, public: &PublicKey) -> Result<Self, String> {
+        let PublicKey::Raw {
+            algorithm: Algorithm::MlKem768,
+            bytes,
+        } = public
+        else {
+            return Err(format!(
+                "expected ML-KEM-768, found {}",
+                super::algorithm_name(public.algorithm())
+            ));
         };
-        Ok(Self { curve, mlkem })
+        self.mlkem = Some(Self::validated_kem(bytes).ok_or("invalid ML-KEM-768 public key")?);
+        Ok(self)
+    }
+
+    pub fn same_curve_key(&self, other: &Self) -> bool {
+        self.curve == other.curve
     }
 
     fn validated_kem(bytes: &[u8]) -> Option<Box<[u8; EK_LEN]>> {

@@ -1,11 +1,9 @@
 //! Inspect PIV slot contents and require explicit consent before replacement.
 use super::{
-    certificate_slot_name, describe_piv, hex_encode, into_metadata_fields, CliResult, KeyReference,
+    certificate_slot_name, describe_piv, hex_encode, query_key_fields, CliResult, KeyReference,
 };
 use canokey::{DeviceProfile, ErrorKind, Phase};
-use ckman_core::piv::{
-    self, CertificateReference, KeyOrigin, KnownOrUnknown, MetadataReference, Slot,
-};
+use ckman_core::piv::{self, CertificateReference, Slot};
 use ckman_core::x509::HashAlgorithm;
 use ckman_core::{DriveError, Exchange};
 use std::io;
@@ -58,41 +56,25 @@ pub(super) fn key(
     exchange: &mut Exchange<'_, io::Error>,
     ask: &mut impl FnMut(&str) -> CliResult<bool>,
 ) -> CliResult<()> {
-    let metadata = match reference {
-        KeyReference::Key(slot) => piv::metadata(
-            profile,
-            MetadataReference::Key(slot),
-            piv::Access::None,
-            exchange,
-        )
-        .map(into_metadata_fields),
-        KeyReference::Attestation => piv::attestation_metadata(profile, exchange),
-    };
-    let status = match metadata {
-        Ok(fields) => {
-            if fields.origin == Some(KnownOrUnknown::Known(KeyOrigin::NotPresent))
-                && fields.public_key.is_none()
-            {
-                None
-            } else {
-                let fingerprint = fields
-                    .public_key
-                    .as_ref()
-                    .and_then(|key| key.to_spki_der().ok())
-                    .map(|spki| {
-                        format!(
-                            "\nExisting public key SHA-256: {}",
-                            hex_encode(&HashAlgorithm::Sha256.hash(&spki))
-                        )
-                    })
-                    .unwrap_or_default();
-                Some(format!(
-                    "Slot {} already contains a private key.{fingerprint}",
-                    reference.name()
-                ))
-            }
+    let status = match query_key_fields(profile, reference, exchange) {
+        Ok(None) => None,
+        Ok(Some(fields)) => {
+            let fingerprint = fields
+                .public_key
+                .as_ref()
+                .and_then(|key| key.to_spki_der().ok())
+                .map(|spki| {
+                    format!(
+                        "\nExisting public key SHA-256: {}",
+                        hex_encode(&HashAlgorithm::Sha256.hash(&spki))
+                    )
+                })
+                .unwrap_or_default();
+            Some(format!(
+                "Slot {} already contains a private key.{fingerprint}",
+                reference.name()
+            ))
         }
-        Err(error) if missing(&error) => None,
         Err(error) if reference != KeyReference::Attestation && unavailable(&error) => {
             Some(format!(
                 "Cannot determine whether slot {} contains a private key on this firmware.",

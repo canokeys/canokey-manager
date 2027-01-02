@@ -1,7 +1,7 @@
 # ckman Privacy Policy
 
-This policy applies to `ckman`, the CanoKey command-line tool, including the
-Windows package `Canokeys.Ckman`.
+This policy covers the CanoKey command-line tool `ckman`, its Windows
+package `Canokeys.Ckman` and the `age-plugin-canokey` helper.
 
 ## Data ckman uses
 
@@ -38,7 +38,8 @@ answer, which may include the PIV PIN. Only use a trusted helper.
 The local `age-plugin-canokey` helper exchanges encrypted file keys, file
 keys and any requested PIV PIN with the age client over standard input and
 output. Use a trusted client. The exported identity file records the device
-serial number, PIV slots and public keys. Share only the public recipient.
+serial number, PIV slots and public keys. It contains no PIN or private
+key. Share only the public recipient.
 Classic P-256 files contain a short public key fingerprint. Hybrid P-256
 files include a tag that lets anyone with the recipient check whether a
 file was likely encrypted to it.
