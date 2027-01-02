@@ -245,7 +245,7 @@ class Suite:
         self.run('PIV Unicode container name', 'piv', 'objects', 'name', '9a', 'Test \u4e2d\u6587', *management)
         assert 'Test \u4e2d\u6587' in self.run('PIV container name readback', 'piv', 'objects', 'name', '9a')
         self.run('PIV key move', 'piv', 'keys', 'move', '9a', '95', *management)
-        self.run('PIV moved source absent', 'piv', 'keys', 'info', '9a', failure='not found')
+        self.run('PIV moved source absent', 'piv', 'keys', 'info', '9a', failure='no private key in PIV slot 9a')
         self.run('PIV certificate retained after move', 'piv', 'certificates', 'export', '9a', cert_file)
         self.run('PIV certificate delete declined', 'piv', 'certificates', 'delete', '9a',
                  *management, input=b'no\n', failure='Cancelled')
@@ -255,7 +255,7 @@ class Suite:
         self.run('PIV deleted certificate absent', 'piv', 'certificates', 'export', '9a', cert_file, failure='not found')
         self.run('PIV moved key retained', 'piv', 'keys', 'info', '95')
         self.run('PIV moved key delete', 'piv', 'keys', 'delete', '95', *management)
-        self.run('PIV deleted key absent', 'piv', 'keys', 'info', '95', failure='not found')
+        self.run('PIV deleted key absent', 'piv', 'keys', 'info', '95', failure='no private key in PIV slot 95')
         for algorithm, key in [('rsa2048', rsa.generate_private_key(public_exponent=65537, key_size=2048)),
                                ('ecc-p384', ec.generate_private_key(ec.SECP384R1())),
                                ('ed25519', ed25519.Ed25519PrivateKey.generate())]:
